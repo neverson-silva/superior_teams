@@ -221,6 +221,7 @@ impl AppTopBarView {
     }
 
     fn minimize(&mut self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::info!(target: "superior_teams::window", event = "main_window_minimize_button");
         window.minimize_window();
         self.emit_intent(TopBarIntent::MinimizeWindow);
         cx.notify();

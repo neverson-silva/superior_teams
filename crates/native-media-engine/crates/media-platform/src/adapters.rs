@@ -9,6 +9,8 @@ mod linux;
 mod linux_call_audio;
 #[cfg(target_os = "linux")]
 mod linux_video;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use linux_video::test_support as linux_video_io_test_support;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]

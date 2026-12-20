@@ -265,3 +265,106 @@ fn nv12_and_gray8_formats_process_cleanly() {
     assert_eq!(out.metadata().format.pixel_format, PixelFormat::Nv12);
     assert_eq!(out.cpu_bytes().unwrap().len(), y_size + uv_size);
 }
+
+#[test]
+fn blur_excludes_thin_foreground_and_has_no_history_on_fast_motion() {
+    use native_media_effects::{
+        VideoEffectsConfig,
+        adapters::outbound::video::{
+            cpu_compositor::CpuVideoCompositor, wgpu_compositor::WgpuVideoCompositor,
+        },
+        application::ports::outbound::{SegmentationMask, VideoCompositorPort},
+    };
+    let _guard = video_runtime_guard();
+    let mut cpu = CpuVideoCompositor::new();
+    let mut gpu = WgpuVideoCompositor::new();
+    let cfg = VideoEffectsConfig {
+        background: BackgroundMode::Blur(BlurIntensity::High),
+        ..Default::default()
+    };
+    let compositors: [&mut dyn VideoCompositorPort; 2] = [&mut cpu, &mut gpu];
+    for compositor in compositors {
+        for x in [12, 61, 25] {
+            let mut meta = make_checkerboard_rgba(80, 48, 0).metadata().clone();
+            meta.sequence = x;
+            let mut mask = SegmentationMask {
+                is_alpha_matte: false,
+                width: 80,
+                height: 48,
+                timestamp_ns: meta.timestamp_ns,
+                data: vec![0; 80 * 48],
+            };
+            let mut data = vec![];
+            for (i, m) in mask.data.iter_mut().enumerate() {
+                let finger = i % 80 == x as usize && (6..42).contains(&(i / 80));
+                *m = if finger { 255 } else { 0 };
+                data.extend(if finger {
+                    [255, (i % 251) as u8, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                });
+            }
+            let frame = VideoFrame::from_cpu(meta, data.into()).unwrap();
+            let out = compositor
+                .compose(frame.clone(), Some(&mask), &cfg)
+                .unwrap();
+            assert_eq!(
+                out.cpu_bytes(),
+                frame.cpu_bytes(),
+                "foreground leaked or lost detail on {:?}",
+                compositor.backend()
+            );
+        }
+    }
+}
+
+#[test]
+fn matte_keeps_background_clear_and_preserves_confident_foreground() {
+    use native_media_effects::{
+        VideoEffectsConfig,
+        adapters::outbound::video::{
+            cpu_compositor::CpuVideoCompositor, wgpu_compositor::WgpuVideoCompositor,
+        },
+        application::ports::outbound::{SegmentationMask, VideoCompositorPort},
+    };
+    let _guard = video_runtime_guard();
+    let mut cpu = CpuVideoCompositor::new();
+    let mut gpu = WgpuVideoCompositor::new();
+    let meta = make_checkerboard_rgba(48, 24, 0).metadata().clone();
+    let frame =
+        VideoFrame::from_cpu(meta.clone(), [200, 150, 100, 255].repeat(48 * 24).into()).unwrap();
+    let mask = SegmentationMask {
+        is_alpha_matte: false,
+        width: 48,
+        height: 24,
+        timestamp_ns: meta.timestamp_ns,
+        data: (0..24)
+            .flat_map(|_| [61, 128, 200, 248].into_iter().flat_map(|v| [v; 12]))
+            .collect(),
+    };
+    let cfg = VideoEffectsConfig {
+        background: BackgroundMode::Remove,
+        ..Default::default()
+    };
+    for compositor in [&mut cpu as &mut dyn VideoCompositorPort, &mut gpu] {
+        let result = compositor
+            .compose(frame.clone(), Some(&mask), &cfg)
+            .unwrap();
+        let bytes = result.cpu_bytes().unwrap();
+        let alpha = |x: usize| bytes[(12 * 48 + x) * 4 + 3];
+        assert_eq!(alpha(6), 0, "uncertain background must clear");
+        assert!(
+            alpha(18).abs_diff(128) <= 2,
+            "the edge must remain half opaque"
+        );
+        assert_eq!(alpha(30), 255);
+        assert_eq!(alpha(42), 255);
+        assert_eq!(&bytes[(12 * 48 + 42) * 4..][..4], &[200, 150, 100, 255]);
+        let mut predicted_alpha = mask.clone();
+        predicted_alpha.is_alpha_matte = true;
+        let result = compositor
+            .compose(frame.clone(), Some(&predicted_alpha), &cfg)
+            .unwrap();
+        assert_eq!(result.cpu_bytes().unwrap()[(12 * 48 + 6) * 4 + 3], 61);
+    }
+}

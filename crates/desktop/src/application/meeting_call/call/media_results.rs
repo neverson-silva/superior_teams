@@ -92,15 +92,24 @@ impl MeetingCall {
                                 }
                             }
                             Err(detail) => {
+                                #[cfg(target_os = "linux")]
+                                let stage_detail = format!(
+                                    "kind=microphone stage=local_capture outcome=error initial={initial} enabled={enabled} error_class={} detail={} detail_hash={}",
+                                    meeting_media_error_class(&detail),
+                                    meeting_media_trace_detail(&detail),
+                                    crate::startup_trace::short_hash(&detail)
+                                );
+                                #[cfg(not(target_os = "linux"))]
+                                let stage_detail = format!(
+                                    "kind=microphone stage=local_capture outcome=error initial={initial} enabled={enabled} error_class={} detail_hash={}",
+                                    meeting_media_error_class(&detail),
+                                    crate::startup_trace::short_hash(&detail)
+                                );
                                 crate::startup_trace::meeting_event(
                                     "meeting_media_stage",
                                     crate::startup_trace::generation(),
                                     "meeting-call",
-                                    &format!(
-                                        "kind=microphone stage=local_capture outcome=error initial={initial} enabled={enabled} error_class={} detail_hash={}",
-                                        meeting_media_error_class(&detail),
-                                        crate::startup_trace::short_hash(&detail)
-                                    ),
+                                    &stage_detail,
                                 );
                                 microphone_rtp_gate.store(false, Ordering::Release);
                                 self.microphone_enabled = false;
@@ -140,9 +149,18 @@ impl MeetingCall {
                                         });
                                     }
                                 }
+                                #[cfg(target_os = "linux")]
+                                let issue_code =
+                                    if meeting_media_error_class(&detail) == "permission" {
+                                        "meeting_microphone"
+                                    } else {
+                                        "meeting_microphone_device"
+                                    };
+                                #[cfg(not(target_os = "linux"))]
+                                let issue_code = "meeting_microphone";
                                 let _ = updates.send(MeetingCallUpdate {
                                     kind: "issue".into(),
-                                    data: json!({"code":"meeting_microphone","detail":detail}),
+                                    data: json!({"code":issue_code,"detail":detail}),
                                 });
                             }
                         }
@@ -381,15 +399,24 @@ impl MeetingCall {
                                 });
                             }
                             Err(detail) => {
+                                #[cfg(target_os = "linux")]
+                                let stage_detail = format!(
+                                    "kind=camera stage=local_capture outcome=error error_class={} detail={} detail_hash={}",
+                                    meeting_media_error_class(&detail),
+                                    meeting_media_trace_detail(&detail),
+                                    crate::startup_trace::short_hash(&detail)
+                                );
+                                #[cfg(not(target_os = "linux"))]
+                                let stage_detail = format!(
+                                    "kind=camera stage=local_capture outcome=error error_class={} detail_hash={}",
+                                    meeting_media_error_class(&detail),
+                                    crate::startup_trace::short_hash(&detail)
+                                );
                                 crate::startup_trace::meeting_event(
                                     "meeting_media_stage",
                                     generation,
                                     "meeting-call",
-                                    &format!(
-                                        "kind=camera stage=local_capture outcome=error error_class={} detail_hash={}",
-                                        meeting_media_error_class(&detail),
-                                        crate::startup_trace::short_hash(&detail)
-                                    ),
+                                    &stage_detail,
                                 );
                                 self.camera_enabled = false;
                                 local_camera_enabled = false;

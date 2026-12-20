@@ -36,6 +36,8 @@ pub struct SegmentationMask {
     pub height: u32,
     pub timestamp_ns: u64,
     pub data: Vec<u8>,
+    /// True when the model predicts opacity directly rather than person confidence.
+    pub is_alpha_matte: bool,
 }
 
 impl SegmentationMask {

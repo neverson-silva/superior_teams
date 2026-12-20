@@ -347,25 +347,32 @@ pub(in crate::application::meeting_call) fn screen_decoder_worker(
             continue;
         }
         if waiting_for_idr {
-            let finish_started = StdInstant::now();
-            if let Some(mut old) = decoder.take() {
-                let _ = old.finish();
-            }
-            let previous_decoder_finish_us = finish_started.elapsed().as_micros();
-            configured_parameter_sets.clear();
-            waiting_for_idr = false;
+            // On Linux, an H.264 IDR already resets inter-frame prediction.
+            // Keeping the decoder avoids reopening FFmpeg/OpenH264 after each
+            // packet gap; the Linux profile showed decoder setup taking several
+            // seconds and repeatedly starving the bounded ingress queue.
+            #[cfg(not(target_os = "linux"))]
+            {
+                let finish_started = StdInstant::now();
+                if let Some(mut old) = decoder.take() {
+                    let _ = old.finish();
+                }
+                let previous_decoder_finish_us = finish_started.elapsed().as_micros();
+                configured_parameter_sets.clear();
 
-            if previous_decoder_finish_us > 0 {
-                crate::startup_trace::meeting_event(
-                    "meeting_video_decoder_finish",
-                    crate::startup_trace::generation(),
-                    "video-decoder",
-                    &format!(
-                        "source_hash={} reason=id_refresh elapsed_us={previous_decoder_finish_us}",
-                        crate::startup_trace::short_hash(&access_unit.source_id.to_string()),
-                    ),
-                );
+                if previous_decoder_finish_us > 0 {
+                    crate::startup_trace::meeting_event(
+                        "meeting_video_decoder_finish",
+                        crate::startup_trace::generation(),
+                        "video-decoder",
+                        &format!(
+                            "source_hash={} reason=id_refresh elapsed_us={previous_decoder_finish_us}",
+                            crate::startup_trace::short_hash(&access_unit.source_id.to_string()),
+                        ),
+                    );
+                }
             }
+            waiting_for_idr = false;
         }
 
         if decoder.is_some() && configured_parameter_sets != latest_parameter_sets && !idr {

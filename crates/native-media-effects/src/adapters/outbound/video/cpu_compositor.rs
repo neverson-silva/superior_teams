@@ -27,6 +27,7 @@ pub struct CpuVideoCompositor {
     rgba_work: Vec<u8>,
     rgba_bg: Vec<u8>,
     blur_tmp: Vec<u8>,
+    weighted: Vec<[i32; 4]>,
     refined_mask: Vec<u8>,
     cached_bg_image: Option<CachedImage>,
     scaled_bg_cache: Option<(u32, u32, Vec<u8>)>,
@@ -39,11 +40,23 @@ impl CpuVideoCompositor {
             rgba_work: Vec::new(),
             rgba_bg: Vec::new(),
             blur_tmp: Vec::new(),
+            weighted: Vec::new(),
             refined_mask: Vec::new(),
             cached_bg_image: None,
             scaled_bg_cache: None,
             smooth_crop: None,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn inspect_blur(
+        &self,
+        dir: &std::path::Path,
+        original: &[u8],
+        w: u32,
+        h: u32,
+    ) -> image::ImageResult<()> {
+        super::inspection::capture(dir, original, &self.refined_mask, &self.rgba_bg, w, h)
     }
 
     fn load_background_rgba<'a>(
@@ -157,6 +170,8 @@ impl VideoCompositorPort for CpuVideoCompositor {
 
         if let Some(m) = mask {
             m.validate()?;
+            #[cfg(debug_assertions)]
+            let start = std::time::Instant::now();
             let mask_slice_buf;
             let raw_mask: &[u8] = if m.width == fmt.width && m.height == fmt.height {
                 &m.data
@@ -165,23 +180,47 @@ impl VideoCompositorPort for CpuVideoCompositor {
                 &mask_slice_buf
             };
             self.refined_mask.resize(w * h, 0);
-            refine_mask_3x3(raw_mask, &mut self.refined_mask, w, h);
+            if m.is_alpha_matte || crate::blur_disable_joint_bilateral() {
+                self.refined_mask.copy_from_slice(raw_mask);
+            } else {
+                refine_mask(
+                    raw_mask,
+                    &self.rgba_work,
+                    &mut self.refined_mask,
+                    w,
+                    h,
+                    (w / m.width as usize).clamp(1, 2),
+                );
+            }
 
             match &config.background {
                 BackgroundMode::None | BackgroundMode::Blur(BlurIntensity::Off) => {}
                 BackgroundMode::Blur(intensity) => {
+                    #[cfg(debug_assertions)]
+                    let refined = std::time::Instant::now();
                     self.rgba_bg.resize(rgba_len, 0);
                     self.rgba_bg.copy_from_slice(&self.rgba_work);
-                    self.blur_tmp.resize(rgba_len, 0);
+                    self.weighted.resize(w * h, [0; 4]);
                     foreground_aware_separable_blur_rgba(
                         &mut self.rgba_bg,
-                        &mut self.blur_tmp,
+                        &mut self.weighted,
                         &self.refined_mask,
                         w,
                         h,
                         intensity.radius_px() as usize,
                     );
+                    #[cfg(debug_assertions)]
+                    let blurred = std::time::Instant::now();
                     composite_rgba_over_bg(&mut self.rgba_work, &self.rgba_bg, &self.refined_mask);
+                    #[cfg(debug_assertions)]
+                    if crate::blur_trace() {
+                        eprintln!(
+                            "blur cpu refine_us={} blur_us={} blend_us={}",
+                            refined.duration_since(start).as_micros(),
+                            blurred.duration_since(refined).as_micros(),
+                            blurred.elapsed().as_micros()
+                        );
+                    }
                 }
                 BackgroundMode::SolidColor { r, g, b } => {
                     composite_rgba_over_solid(
@@ -262,7 +301,11 @@ impl VideoCompositorPort for CpuVideoCompositor {
     }
 }
 
-fn unpack_to_rgba(src: &[u8], fmt: &VideoFormat, dst: &mut [u8]) -> Result<(), EffectsError> {
+pub(super) fn unpack_to_rgba(
+    src: &[u8],
+    fmt: &VideoFormat,
+    dst: &mut [u8],
+) -> Result<(), EffectsError> {
     let w = fmt.width as usize;
     let h = fmt.height as usize;
     match fmt.pixel_format {
@@ -367,7 +410,10 @@ fn unpack_to_rgba(src: &[u8], fmt: &VideoFormat, dst: &mut [u8]) -> Result<(), E
     Ok(())
 }
 
-fn pack_from_rgba(rgba: &[u8], orig: &VideoFormat) -> Result<(VideoFormat, Vec<u8>), EffectsError> {
+pub(super) fn pack_from_rgba(
+    rgba: &[u8],
+    orig: &VideoFormat,
+) -> Result<(VideoFormat, Vec<u8>), EffectsError> {
     let w = orig.width as usize;
     let h = orig.height as usize;
     match orig.pixel_format {
@@ -541,87 +587,106 @@ fn pack_from_rgba(rgba: &[u8], orig: &VideoFormat) -> Result<(VideoFormat, Vec<u
     }
 }
 
-fn refine_mask_3x3(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
-    if w < 3 || h < 3 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    for y in 0..h {
-        let y0 = y.saturating_sub(1);
-        let y2 = (y + 1).min(h - 1);
-        for x in 0..w {
-            let x0 = x.saturating_sub(1);
-            let x2 = (x + 1).min(w - 1);
-            let sum: u32 = src[y0 * w + x0] as u32
-                + src[y0 * w + x] as u32
-                + src[y0 * w + x2] as u32
-                + src[y * w + x0] as u32
-                + src[y * w + x] as u32 * 4
-                + src[y * w + x2] as u32
-                + src[y2 * w + x0] as u32
-                + src[y2 * w + x] as u32
-                + src[y2 * w + x2] as u32;
-            dst[y * w + x] = (sum / 12) as u8;
+// Joint bilateral refinement only on uncertain pixels. Preserve opaque thin features.
+fn refine_mask(src: &[u8], rgba: &[u8], dst: &mut [u8], w: usize, h: usize, step: usize) {
+    let rgb = rgba.as_chunks::<4>().0;
+    for (i, &m) in src.iter().enumerate() {
+        if m <= 12 || m >= 243 {
+            dst[i] = if m <= 12 { 0 } else { 255 };
+            continue;
         }
+        let mut sum = 0.;
+        let mut weight = 0.;
+        for dy in -3isize..=3 {
+            let y = (i / w).saturating_add_signed(dy * step as isize).min(h - 1);
+            for dx in -3isize..=3 {
+                let x = (i % w).saturating_add_signed(dx * step as isize).min(w - 1);
+                let j = y * w + x;
+                let mut d = 0.;
+                for c in 0..3 {
+                    let delta = rgb[i][c] as f32 - rgb[j][c] as f32;
+                    d += delta * delta;
+                }
+                let k = (-(dx * dx + dy * dy) as f32 / (2. * 2.2 * 2.2)
+                    - d / (2. * (0.085 * 255.) * (0.085 * 255.)))
+                    .exp();
+                sum += src[j] as f32 * k;
+                weight += k;
+            }
+        }
+        let prior = f32::from(m) / 255.;
+        let foreground = mask_ramp(0.85, 0.95, prior);
+        let background_ceiling = mask_ramp(0.05, 0.25, prior);
+        let alpha =
+            mask_ramp(0.26, 0.74, sum / (255. * weight)).clamp(foreground, background_ceiling);
+        dst[i] = (255. * alpha).round() as u8;
     }
 }
 
+fn mask_ramp(low: f32, high: f32, value: f32) -> f32 {
+    let t = ((value - low) / (high - low)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Sliding box sums carry both numerator and support through both axes.
+// At the largest radius (19), 39² * 255² fits in i32.
 fn foreground_aware_separable_blur_rgba(
     buf: &mut [u8],
-    tmp: &mut [u8],
+    tmp: &mut [[i32; 4]],
     mask: &[u8],
     w: usize,
     h: usize,
-    radius: usize,
+    r: usize,
 ) {
-    if radius == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let r = radius.min(w.max(h));
-    // Horizontal pass weighted by background mask (eliminates foreground halo bleeding).
-    for y in 0..h {
-        let row_off = y * w * 4;
-        let mask_row = y * w;
-        for x in 0..w {
-            let x_start = x.saturating_sub(r);
-            let x_end = (x + r).min(w - 1);
-            let mut acc = [0.0f32; 3];
-            let mut wsum = 0.0f32;
-            for xx in x_start..=x_end {
-                let bg_w = ((255 - mask[mask_row + xx]) as f32 / 255.0).max(0.001);
-                let p = &buf[row_off + xx * 4..];
-                acc[0] += p[0] as f32 * bg_w;
-                acc[1] += p[1] as f32 * bg_w;
-                acc[2] += p[2] as f32 * bg_w;
-                wsum += bg_w;
-            }
-            let d = &mut tmp[row_off + x * 4..row_off + x * 4 + 4];
-            d[0] = (acc[0] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[1] = (acc[1] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[2] = (acc[2] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[3] = 255;
+    let pixels = buf.as_chunks_mut::<4>().0;
+    let sample = |i: usize| {
+        let t = ((mask[i] as f32 / 255. - 0.02) / 0.23).clamp(0., 1.);
+        let weight = (255. * (1. - t * t * (3. - 2. * t))).round() as i32;
+        let [r, g, b, _] = pixels[i];
+        [
+            r as i32 * weight,
+            g as i32 * weight,
+            b as i32 * weight,
+            weight,
+        ]
+    };
+    fn add(acc: &mut [i32; 4], p: [i32; 4], sign: i32) {
+        for c in 0..4 {
+            acc[c] += p[c] * sign;
         }
     }
-    // Vertical pass
-    for x in 0..w {
-        for y in 0..h {
-            let y_start = y.saturating_sub(r);
-            let y_end = (y + r).min(h - 1);
-            let mut acc = [0.0f32; 3];
-            let mut wsum = 0.0f32;
-            for yy in y_start..=y_end {
-                let bg_w = ((255 - mask[yy * w + x]) as f32 / 255.0).max(0.001);
-                let p = &tmp[(yy * w + x) * 4..];
-                acc[0] += p[0] as f32 * bg_w;
-                acc[1] += p[1] as f32 * bg_w;
-                acc[2] += p[2] as f32 * bg_w;
-                wsum += bg_w;
+    for row in (0..w * h).step_by(w) {
+        let mut sum = [0; 4];
+        for x in 0..r.min(w) {
+            add(&mut sum, sample(row + x), 1);
+        }
+        for x in 0..w {
+            if x + r < w {
+                add(&mut sum, sample(row + x + r), 1);
             }
-            let d = &mut buf[(y * w + x) * 4..(y * w + x) * 4 + 4];
-            d[0] = (acc[0] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[1] = (acc[1] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[2] = (acc[2] / wsum).round().clamp(0.0, 255.0) as u8;
-            d[3] = 255;
+            if x > r {
+                add(&mut sum, sample(row + x - r - 1), -1);
+            }
+            tmp[row + x] = sum;
+        }
+    }
+    for x in 0..w {
+        let mut sum = [0; 4];
+        for y in 0..r.min(h) {
+            add(&mut sum, tmp[y * w + x], 1);
+        }
+        for y in 0..h {
+            if y + r < h {
+                add(&mut sum, tmp[(y + r) * w + x], 1);
+            }
+            if y > r {
+                add(&mut sum, tmp[(y - r - 1) * w + x], -1);
+            }
+            if sum[3] > 0 {
+                for c in 0..3 {
+                    pixels[y * w + x][c] = ((sum[c] + sum[3] / 2) / sum[3]) as u8;
+                }
+            }
         }
     }
 }
@@ -901,13 +966,6 @@ fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
 }
 
 fn resize_gray(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (dw as usize) * (dh as usize)];
-    for y in 0..dh as usize {
-        let sy = (y * sh as usize / dh as usize).min(sh as usize - 1);
-        for x in 0..dw as usize {
-            let sx = (x * sw as usize / dw as usize).min(sw as usize - 1);
-            out[y * dw as usize + x] = src[sy * sw as usize + sx];
-        }
-    }
-    out
+    let src = image::GrayImage::from_raw(sw, sh, src.to_vec()).expect("validated mask");
+    image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle).into_raw()
 }

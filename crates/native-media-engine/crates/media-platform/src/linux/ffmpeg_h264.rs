@@ -61,7 +61,7 @@ pub(super) enum H264HardwareEncoderDevice {
     Nvenc { cuda_ordinal: u32 },
     Qsv { render_node: PathBuf },
     VulkanVideo { physical_device_index: usize },
-    Vaapi { render_node: PathBuf },
+    Vaapi { render_node: PathBuf, cqp: bool },
 }
 
 #[derive(Default)]
@@ -81,6 +81,21 @@ pub(super) struct H264HardwareDecoderMetrics {
 }
 
 pub(super) fn probe_h264_hardware_encoder(
+    config: VideoEncoderConfig,
+) -> Result<H264HardwareEncoderDevice, String> {
+    #[cfg(not(feature = "test-fault-injection"))]
+    {
+        static CACHED: std::sync::OnceLock<Result<H264HardwareEncoderDevice, String>> =
+            std::sync::OnceLock::new();
+        return CACHED
+            .get_or_init(|| probe_h264_hardware_encoder_uncached(config))
+            .clone();
+    }
+    #[cfg(feature = "test-fault-injection")]
+    probe_h264_hardware_encoder_uncached(config)
+}
+
+fn probe_h264_hardware_encoder_uncached(
     config: VideoEncoderConfig,
 ) -> Result<H264HardwareEncoderDevice, String> {
     let mut failures = Vec::new();
@@ -162,10 +177,24 @@ pub(super) fn probe_h264_hardware_encoder(
             }
         }
 
-        let device = H264HardwareEncoderDevice::Vaapi { render_node };
-        match probe_ffmpeg_encoder(&device, config) {
-            Ok(()) => return Ok(device),
-            Err(reason) => failures.push(format!("VA-API: {reason}")),
+        let cbr_device = H264HardwareEncoderDevice::Vaapi {
+            render_node: render_node.clone(),
+            cqp: false,
+        };
+        match probe_ffmpeg_encoder(&cbr_device, config) {
+            Ok(()) => return Ok(cbr_device),
+            Err(reason) => {
+                let cqp_device = H264HardwareEncoderDevice::Vaapi {
+                    render_node,
+                    cqp: true,
+                };
+                match probe_ffmpeg_encoder(&cqp_device, config) {
+                    Ok(()) => return Ok(cqp_device),
+                    Err(cqp_reason) => {
+                        failures.push(format!("VA-API: {reason}; CQP fallback: {cqp_reason}"));
+                    }
+                }
+            }
         }
     }
 
@@ -202,6 +231,17 @@ pub(super) fn probe_h264_hardware_encoder(
 }
 
 pub(super) fn probe_h264_hardware_decoder(
+    width: u32,
+    height: u32,
+) -> Result<H264HardwareDecoderDevice, String> {
+    static CACHED: std::sync::OnceLock<Result<H264HardwareDecoderDevice, String>> =
+        std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| probe_h264_hardware_decoder_uncached(width, height))
+        .clone()
+}
+
+fn probe_h264_hardware_decoder_uncached(
     width: u32,
     height: u32,
 ) -> Result<H264HardwareDecoderDevice, String> {
@@ -779,7 +819,7 @@ fn ffmpeg_encoder_arguments(
                 name.into(),
             ]);
         }
-        H264HardwareEncoderDevice::Vaapi { render_node } => {
+        H264HardwareEncoderDevice::Vaapi { render_node, .. } => {
             let name = "superiorteams_vaapi";
             args.extend([
                 "-init_hw_device".into(),
@@ -912,8 +952,14 @@ fn ffmpeg_encoder_arguments(
         encoder.into(),
         "-profile:v".into(),
         profile.into(),
-        "-b:v".into(),
-        config.target_bitrate_bps.to_string(),
+    ]);
+    if matches!(device, H264HardwareEncoderDevice::Vaapi { cqp: true, .. }) {
+        // Free Intel iHD drivers often advertise only CQP for low-power H.264 encode.
+        args.extend(["-rc_mode".into(), "CQP".into(), "-qp".into(), "24".into()]);
+    } else {
+        args.extend(["-b:v".into(), config.target_bitrate_bps.to_string()]);
+    }
+    args.extend([
         "-g".into(),
         config.keyframe_interval.to_string(),
         "-bf".into(),

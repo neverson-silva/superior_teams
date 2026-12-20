@@ -35,7 +35,7 @@ use superiorteams_media_engine::{
 
 /// Frames queued per consumer. A slow consumer drops frames instead of making
 /// the capture thread or the other consumer wait.
-const SUBSCRIBER_QUEUE_FRAMES: usize = 2;
+const SUBSCRIBER_QUEUE_FRAMES: usize = 1;
 /// Poll interval while somebody consumes frames. The native capture API is
 /// non-blocking; 30 fps delivers a frame every ~33 ms.
 const ACTIVE_POLL: Duration = Duration::from_millis(4);
@@ -381,7 +381,10 @@ fn host_main(
     };
 
     let mut queue_report_at = Instant::now();
-    let trace_queues = crate::startup_trace::meeting_enabled();
+    let blur_trace =
+        cfg!(debug_assertions) && std::env::var("SUPERIOR_BLUR_TRACE").as_deref() == Ok("1");
+    let trace_queues = crate::startup_trace::meeting_enabled() || blur_trace;
+    let mut captured = 0_u64;
     loop {
         let consumers = {
             let mut state = shared.state();
@@ -395,6 +398,9 @@ fn host_main(
         };
         match session.try_next_frame() {
             Ok(Some(frame)) => {
+                if blur_trace {
+                    captured += 1;
+                }
                 if consumers > 0 {
                     fan_out(&shared, frame);
                 }
@@ -426,6 +432,13 @@ fn host_main(
                 .collect::<Vec<_>>()
                 .join(",");
             drop(state);
+            if blur_trace {
+                eprintln!(
+                    "blur camera_fps={:.2} {queues}",
+                    captured as f64 / queue_report_at.elapsed().as_secs_f64()
+                );
+                captured = 0;
+            }
             trace("queue_window", &queues);
             queue_report_at = Instant::now();
         }

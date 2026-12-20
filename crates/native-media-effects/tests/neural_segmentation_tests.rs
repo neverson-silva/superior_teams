@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(debug_assertions)]
+use native_media_effects::adapters::outbound::video::neural_segmentation::inspect_input;
 use native_media_effects::adapters::outbound::video::neural_segmentation::{
     SelfieModelVariant, TractNeuralSegmenter,
 };
@@ -117,6 +119,51 @@ fn make_nv12(w: u32, h: u32) -> VideoFrame {
         format,
     };
     VideoFrame::from_cpu(meta, Arc::from(bytes)).unwrap()
+}
+
+#[cfg(debug_assertions)]
+fn make_solid_rgba(w: u32, h: u32, color: [u8; 4]) -> VideoFrame {
+    let mut bytes = Vec::with_capacity(w as usize * h as usize * 4);
+    for _ in 0..(w as usize * h as usize) {
+        bytes.extend_from_slice(&color);
+    }
+    VideoFrame::from_cpu(
+        VideoFrameMetadata {
+            sequence: 3,
+            timestamp_ns: 3_000_000,
+            clock_domain: TimestampClockDomain::SystemMonotonic,
+            format: VideoFormat {
+                pixel_format: PixelFormat::Rgba8,
+                width: w,
+                height: h,
+                planes: vec![VideoPlaneLayout {
+                    offset: Some(0),
+                    row_stride: w as usize * 4,
+                    rows: h as usize,
+                }],
+                colorimetry: Colorimetry::default(),
+                bit_depth: 8,
+            },
+        },
+        Arc::from(bytes),
+    )
+    .unwrap()
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn model_preprocessing_stretches_the_complete_frame_without_padding() {
+    let frame = make_solid_rgba(4, 2, [192, 64, 32, 255]);
+
+    for variant in [SelfieModelVariant::Square, SelfieModelVariant::Landscape] {
+        let input = inspect_input(&frame, variant).expect("debug model input");
+        let (width, height) = variant.dims();
+        assert_eq!(input.dimensions(), (width as u32, height as u32));
+        for (x, y) in [(0, 0), (input.width() / 2, 0), (0, input.height() - 1)] {
+            let pixel = input.get_pixel(x, y).0;
+            assert_eq!(pixel, [192, 64, 32], "padding found in {variant:?} input");
+        }
+    }
 }
 
 fn make_gray8(w: u32, h: u32, pad_bytes: usize) -> VideoFrame {

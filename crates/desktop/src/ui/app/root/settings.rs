@@ -218,6 +218,7 @@ impl AppRoot {
             SettingsIntent::NotificationsChanged(preferences) => {
                 self.notifications.preferences = preferences;
                 self.hide_desktop_messages(cx);
+                self.close_stale_desktop_notices(cx);
                 let mut persisted = load_preferences();
                 persisted.notifications = preferences;
                 write_preferences(persisted);
@@ -373,8 +374,6 @@ impl AppRoot {
                     .main_window
                     .map(gpui::AnyWindowHandle::from)
                     .into_iter()
-                    .chain(self.meeting_prejoin_window.map(Into::into))
-                    .chain(self.live_meeting_window.map(Into::into))
                     .chain(
                         self.detached_chat_windows
                             .values()

@@ -6,9 +6,16 @@ pub(crate) mod camera_capture_hub;
 #[path = "database_adapter.rs"]
 pub mod database;
 pub(crate) mod desktop_notifications;
+#[cfg(target_os = "linux")]
+mod gpu_adapter_selection;
 pub(crate) mod media_devices;
 pub(crate) mod meeting_backgrounds;
 mod rocks_database;
+
+#[cfg(target_os = "linux")]
+pub(crate) use gpu_adapter_selection::configure_gpui_gpu_preference;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_gpui_gpu_preference() {}
 
 use std::sync::OnceLock;
 

@@ -3,7 +3,9 @@
 //!
 //! Camera capture prefers a supported MJPEG mode when FFmpeg is available,
 //! then decodes it to an owned BGRA frame. V4L2 raw capture remains the native
-//! fallback. Screen capture always goes through the XDG ScreenCast portal so
+//! fallback, normalizing common camera packings at the capture boundary. Other
+//! camera formats can use the installed FFmpeg V4L2 decoder after a first-frame
+//! probe. Screen capture always goes through the XDG ScreenCast portal so
 //! the desktop owns source selection and consent on both X11 and Wayland.
 
 use std::{
@@ -50,17 +52,17 @@ use crate::{
     LinuxPortalSourceSelection, LinuxV4l2Capture, LinuxV4l2CaptureModeRequest,
     LinuxV4l2NativeVideoFrame, LinuxVideoDecoder, LinuxVideoDecoderRequest, LinuxVideoEncoder,
     LinuxVideoEncoderRequest, discover_v4l2_cameras, linux::LinuxVulkanDmaBufVideoFrame,
-    start_portal_screen_capture,
+    preferred_linux_v4l2_fourcc, start_portal_screen_capture,
 };
 
 const PORTAL_PICKER_DISPLAY_SOURCE_ID: u32 = 0;
 const PORTAL_PICKER_WINDOW_SOURCE_ID: u32 = 1;
-const MJPEG_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-const MJPEG_STARTUP_POLL: Duration = Duration::from_millis(4);
+const CAMERA_DECODE_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const CAMERA_DECODE_STARTUP_POLL: Duration = Duration::from_millis(4);
 
 enum LinuxRealtimeCapture {
     V4l2(LinuxV4l2Capture),
-    Mjpeg(LinuxFfmpegMjpegCapture),
+    Ffmpeg(LinuxFfmpegCameraCapture),
     Portal(LinuxPortalScreenCaptureSession),
 }
 
@@ -76,7 +78,7 @@ impl VideoCaptureSession for LinuxRealtimeCaptureSession {
         loop {
             let next = match &mut self.capture {
                 LinuxRealtimeCapture::V4l2(capture) => capture.try_next_frame(),
-                LinuxRealtimeCapture::Mjpeg(capture) => capture.try_next_frame()?,
+                LinuxRealtimeCapture::Ffmpeg(capture) => capture.try_next_frame()?,
                 LinuxRealtimeCapture::Portal(capture) => capture
                     .try_next_screen_frame()
                     .map_err(|error| VideoIoError::Adapter(error.to_string()))?,
@@ -108,7 +110,7 @@ impl VideoCaptureSession for LinuxRealtimeCaptureSession {
             LinuxRealtimeCapture::V4l2(capture) => capture
                 .stop()
                 .map_err(|error| VideoIoError::Adapter(error.to_string())),
-            LinuxRealtimeCapture::Mjpeg(capture) => capture.stop().map_err(VideoIoError::Adapter),
+            LinuxRealtimeCapture::Ffmpeg(capture) => capture.stop().map_err(VideoIoError::Adapter),
             LinuxRealtimeCapture::Portal(capture) => capture
                 .stop()
                 .map_err(|error| VideoIoError::Adapter(error.to_string())),
@@ -198,7 +200,7 @@ impl VideoIoPort for NativePlatformAdapters {
             LinuxRealtimeCapture::V4l2(capture) => negotiated_fps(capture.mode())
                 .map(|fps| request.frames_per_second.min(fps))
                 .unwrap_or(request.frames_per_second),
-            LinuxRealtimeCapture::Mjpeg(capture) => {
+            LinuxRealtimeCapture::Ffmpeg(capture) => {
                 request.frames_per_second.min(capture.output_fps)
             }
             LinuxRealtimeCapture::Portal(_) => request.frames_per_second,
@@ -226,6 +228,8 @@ impl VideoIoPort for NativePlatformAdapters {
         packet_queue_capacity: usize,
         max_packet_bytes: usize,
     ) -> Result<Box<dyn RealtimeVideoEncoder>, VideoIoError> {
+        let target_width = config.width;
+        let target_height = config.height;
         let encoder = self
             .open_video_encoder(LinuxVideoEncoderRequest {
                 config,
@@ -235,6 +239,8 @@ impl VideoIoPort for NativePlatformAdapters {
             .map_err(|error| VideoIoError::Adapter(error.to_string()))?;
         Ok(Box::new(LinuxRealtimeEncoder {
             encoder,
+            target_width,
+            target_height,
             video_processor: None,
             processing_notice: None,
             latest_processed_frame: None,
@@ -353,23 +359,27 @@ fn start_camera_capture(
         )
     });
     let mut mjpeg_failure = None;
-    if let Some((mode, capture_fps)) = mjpeg_modes.first().copied() {
-        match LinuxFfmpegMjpegCapture::start(
+    for (mode, capture_fps) in mjpeg_modes.into_iter().take(4) {
+        match LinuxFfmpegCameraCapture::start(
             &camera.path,
             mode.width,
             mode.height,
-            capture_fps,
+            Some(capture_fps),
             requested_fps.min(capture_fps),
             queue_capacity,
+            Some("mjpeg"),
         ) {
-            Ok(capture) => return Ok(LinuxRealtimeCapture::Mjpeg(capture)),
+            Ok(capture) => return Ok(LinuxRealtimeCapture::Ffmpeg(capture)),
             Err(error) => mjpeg_failure = Some(error),
         }
     }
 
     let mut raw_modes = modes
         .iter()
-        .filter(|mode| matches!(mode.fourcc.as_str(), "NV12" | "P010" | "YUYV" | "GREY"))
+        .filter(|mode| {
+            let code = fourcc_bytes(&mode.fourcc);
+            preferred_linux_v4l2_fourcc(code, &[code]).is_some()
+        })
         .filter_map(|mode| selected_capture_fps(mode, requested_fps).map(|fps| (mode, fps)))
         .filter(|(mode, _)| mode.width <= 3840 && mode.height <= 2160)
         .collect::<Vec<_>>();
@@ -385,39 +395,46 @@ fn start_camera_capture(
         )
     });
 
-    if let Some((mode, capture_fps)) = raw_modes.first().copied() {
+    let mut raw_failures = Vec::new();
+    for (mode, capture_fps) in raw_modes.into_iter().take(8) {
         let request = LinuxV4l2CaptureModeRequest {
             width: mode.width,
             height: mode.height,
             pixel_format: fourcc_bytes(&mode.fourcc),
-            frame_rate_numerator: 1,
-            frame_rate_denominator: capture_fps,
+            frame_rate_numerator: capture_fps,
+            frame_rate_denominator: 1,
         };
         match LinuxV4l2Capture::start_with_mode(&camera.path, queue_capacity, request) {
             Ok(capture) => return Ok(LinuxRealtimeCapture::V4l2(capture)),
-            Err(error) => {
-                let detail = match mjpeg_failure {
-                    Some(mjpeg_error) => {
-                        format!("MJPEG mode failed ({mjpeg_error}); raw V4L2 mode failed ({error})")
-                    }
-                    None => error.to_string(),
-                };
-                return Err(VideoIoError::Adapter(detail));
-            }
+            Err(error) => raw_failures.push(format!(
+                "{} {}x{}: {error}",
+                mode.fourcc, mode.width, mode.height
+            )),
         }
     }
 
-    LinuxV4l2Capture::start(&camera.path, queue_capacity)
-        .map(LinuxRealtimeCapture::V4l2)
-        .map_err(|error| {
-            let detail = match mjpeg_failure {
-                Some(mjpeg_error) => format!(
-                    "MJPEG mode failed ({mjpeg_error}); native raw V4L2 fallback failed ({error})"
-                ),
-                None => error.to_string(),
-            };
-            VideoIoError::Adapter(detail)
-        })
+    // Formats without a discrete advertised interval (common for virtual
+    // cameras) still get the native current-mode/format-negotiation path.
+    match LinuxV4l2Capture::start(&camera.path, queue_capacity) {
+        Ok(capture) => return Ok(LinuxRealtimeCapture::V4l2(capture)),
+        Err(error) => raw_failures.push(error.to_string()),
+    }
+
+    // Let the installed V4L2 demuxer/decoder negotiate formats outside the
+    // native packing set (including compressed cameras). Accept this backend
+    // only after it actually delivers its first decoded frame.
+    match LinuxFfmpegCameraCapture::start_current(&camera.path, requested_fps, queue_capacity) {
+        Ok(capture) => Ok(LinuxRealtimeCapture::Ffmpeg(capture)),
+        Err(error) => {
+            let mjpeg = mjpeg_failure
+                .map(|error| format!("MJPEG: {error}; "))
+                .unwrap_or_default();
+            Err(VideoIoError::Adapter(format!(
+                "{mjpeg}native V4L2: {}; FFmpeg camera fallback: {error}",
+                raw_failures.join("; ")
+            )))
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -497,7 +514,7 @@ fn negotiated_fps(mode: crate::LinuxV4l2NegotiatedMode) -> Option<u32> {
     u32::try_from(denominator.div_ceil(numerator)).ok()
 }
 
-struct LinuxFfmpegMjpegCapture {
+struct LinuxFfmpegCameraCapture {
     child: Option<Child>,
     frames: Arc<ArrayQueue<VideoFrame>>,
     first_frame: Option<VideoFrame>,
@@ -520,7 +537,7 @@ struct V4l2ModeRestore {
 impl V4l2ModeRestore {
     fn capture(path: &PathBuf) -> Result<Self, String> {
         let device = Device::with_path(path).map_err(|error| {
-            format!("could not snapshot V4L2 mode before MJPEG capture: {error}")
+            format!("could not snapshot V4L2 mode before FFmpeg capture: {error}")
         })?;
         let format = device
             .format()
@@ -559,14 +576,37 @@ impl V4l2ModeRestore {
     }
 }
 
-impl LinuxFfmpegMjpegCapture {
+impl LinuxFfmpegCameraCapture {
+    fn start_current(
+        path: &PathBuf,
+        output_fps: u32,
+        queue_capacity: usize,
+    ) -> Result<Self, String> {
+        let device = Device::with_path(path)
+            .map_err(|error| format!("could not query camera fallback dimensions: {error}"))?;
+        let format = device
+            .format()
+            .map_err(|error| format!("could not query camera fallback format: {error}"))?;
+        drop(device);
+        Self::start(
+            path,
+            format.width,
+            format.height,
+            None,
+            output_fps,
+            queue_capacity,
+            None,
+        )
+    }
+
     fn start(
         path: &PathBuf,
         width: u32,
         height: u32,
-        input_fps: u32,
+        input_fps: Option<u32>,
         output_fps: u32,
         queue_capacity: usize,
+        input_format: Option<&str>,
     ) -> Result<Self, String> {
         let mode_restore = V4l2ModeRestore::capture(path)?;
         let frame_bytes = usize::try_from(width)
@@ -574,41 +614,52 @@ impl LinuxFfmpegMjpegCapture {
             .and_then(|width| usize::try_from(height).ok()?.checked_mul(width))
             .and_then(|pixels| pixels.checked_mul(4))
             .filter(|bytes| *bytes > 0 && *bytes <= MAX_VIDEO_PREVIEW_PIXELS.saturating_mul(4))
-            .ok_or_else(|| "MJPEG camera dimensions exceed the bounded frame limit".to_owned())?;
+            .ok_or_else(|| "camera dimensions exceed the bounded frame limit".to_owned())?;
         let format = bgra_video_format(width, height)?;
-        let child = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-analyzeduration",
-                "0",
-                "-probesize",
-                "32",
-                "-thread_queue_size",
-                "1",
-                "-f",
-                "v4l2",
-                "-input_format",
-                "mjpeg",
-                "-video_size",
-            ])
-            .arg(format!("{width}x{height}"))
-            .args(["-framerate"])
-            .arg(input_fps.to_string())
+        let mut command = Command::new("ffmpeg");
+        command.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-thread_queue_size",
+            "1",
+            "-f",
+            "v4l2",
+        ]);
+        // Unknown compressed input may need codec headers before decoding.
+        // Bound that probe while keeping the established MJPEG fast path.
+        command.args([
+            "-analyzeduration",
+            if input_format.is_some() {
+                "0"
+            } else {
+                "1000000"
+            },
+            "-probesize",
+            if input_format.is_some() {
+                "32"
+            } else {
+                "1048576"
+            },
+        ]);
+        if let Some(input_format) = input_format {
+            command.args(["-input_format", input_format]);
+        }
+        command.args(["-video_size", &format!("{width}x{height}")]);
+        if let Some(input_fps) = input_fps {
+            command.args(["-framerate", &input_fps.to_string()]);
+        }
+        let child = command
             .arg("-i")
             .arg(path)
+            .args(["-an", "-sn", "-dn", "-threads", "1", "-vf"])
+            .arg(format!("scale={width}:{height}"))
             .args([
-                "-an",
-                "-sn",
-                "-dn",
-                "-threads",
-                "1",
                 "-fps_mode",
                 "passthrough",
                 "-f",
@@ -621,7 +672,7 @@ impl LinuxFfmpegMjpegCapture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("could not start FFmpeg MJPEG camera decode: {error}"))?;
+            .map_err(|error| format!("could not start FFmpeg camera decode: {error}"))?;
 
         let frames = Arc::new(ArrayQueue::new(queue_capacity.max(1)));
         let failure = Arc::new(Mutex::new(None));
@@ -643,17 +694,17 @@ impl LinuxFfmpegMjpegCapture {
             .child
             .as_mut()
             .and_then(|child| child.stdout.take())
-            .ok_or_else(|| "FFmpeg MJPEG decoder has no stdout pipe".to_owned())?;
+            .ok_or_else(|| "FFmpeg camera decoder has no stdout pipe".to_owned())?;
         let stderr_pipe = capture
             .child
             .as_mut()
             .and_then(|child| child.stderr.take())
-            .ok_or_else(|| "FFmpeg MJPEG decoder has no stderr pipe".to_owned())?;
+            .ok_or_else(|| "FFmpeg camera decoder has no stderr pipe".to_owned())?;
         let reader_frames = Arc::clone(&frames);
         let reader_failure = Arc::clone(&failure);
         let reader_stopped = Arc::clone(&stopped);
         let reader = thread::Builder::new()
-            .name("superior-mjpeg-camera-frames".into())
+            .name("superior-ffmpeg-camera-frames".into())
             .spawn(move || {
                 let started = Instant::now();
                 let mut stdout = stdout;
@@ -690,7 +741,7 @@ impl LinuxFfmpegMjpegCapture {
                             if !reader_stopped.load(Ordering::Acquire) {
                                 set_first_error(
                                     &reader_failure,
-                                    "FFmpeg MJPEG camera stream ended".into(),
+                                    "FFmpeg camera stream ended".into(),
                                 );
                             }
                             break;
@@ -699,7 +750,7 @@ impl LinuxFfmpegMjpegCapture {
                             if !reader_stopped.load(Ordering::Acquire) {
                                 set_first_error(
                                     &reader_failure,
-                                    format!("could not read FFmpeg MJPEG frame: {error}"),
+                                    format!("could not read FFmpeg camera frame: {error}"),
                                 );
                             }
                             break;
@@ -707,11 +758,11 @@ impl LinuxFfmpegMjpegCapture {
                     }
                 }
             })
-            .map_err(|error| format!("could not create FFmpeg MJPEG reader: {error}"))?;
+            .map_err(|error| format!("could not create FFmpeg camera reader: {error}"))?;
         capture.reader = Some(reader);
         let stderr_copy = Arc::clone(&stderr);
         let stderr_reader = thread::Builder::new()
-            .name("superior-mjpeg-camera-stderr".into())
+            .name("superior-ffmpeg-camera-stderr".into())
             .spawn(move || {
                 let mut stderr_pipe = stderr_pipe;
                 let mut captured = Vec::with_capacity(4096);
@@ -735,7 +786,7 @@ impl LinuxFfmpegMjpegCapture {
             .map_err(|error| format!("could not create FFmpeg diagnostic reader: {error}"))?;
         capture.stderr_reader = Some(stderr_reader);
 
-        let deadline = Instant::now() + MJPEG_STARTUP_TIMEOUT;
+        let deadline = Instant::now() + CAMERA_DECODE_STARTUP_TIMEOUT;
         loop {
             if let Some(frame) = capture.frames.pop() {
                 capture.first_frame = Some(frame);
@@ -761,7 +812,7 @@ impl LinuxFfmpegMjpegCapture {
                         let detail = capture.stderr_detail();
                         let _ = capture.stop();
                         return Err(format!(
-                            "FFmpeg MJPEG camera exited during startup ({status}): {detail}"
+                            "FFmpeg camera exited during startup ({status}): {detail}"
                         ));
                     }
                     Err(error) => {
@@ -775,12 +826,12 @@ impl LinuxFfmpegMjpegCapture {
                 let detail = capture.stderr_detail();
                 let _ = capture.stop();
                 return Err(if detail.is_empty() {
-                    "FFmpeg MJPEG camera did not produce a frame within five seconds".into()
+                    "FFmpeg camera did not produce a frame within five seconds".into()
                 } else {
-                    format!("FFmpeg MJPEG camera startup timed out: {detail}")
+                    format!("FFmpeg camera startup timed out: {detail}")
                 });
             }
-            thread::sleep(MJPEG_STARTUP_POLL);
+            thread::sleep(CAMERA_DECODE_STARTUP_POLL);
         }
     }
 
@@ -828,12 +879,12 @@ impl LinuxFfmpegMjpegCapture {
             if let Some(reader) = self.reader.take()
                 && reader.join().is_err()
             {
-                failures.push("FFmpeg MJPEG frame reader panicked".into());
+                failures.push("FFmpeg camera frame reader panicked".into());
             }
             if let Some(reader) = self.stderr_reader.take()
                 && reader.join().is_err()
             {
-                failures.push("FFmpeg MJPEG diagnostic reader panicked".into());
+                failures.push("FFmpeg camera diagnostic reader panicked".into());
             }
         }
         while self.frames.pop().is_some() {}
@@ -853,9 +904,26 @@ impl LinuxFfmpegMjpegCapture {
     }
 }
 
-impl Drop for LinuxFfmpegMjpegCapture {
+impl Drop for LinuxFfmpegCameraCapture {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(feature = "test-fault-injection")]
+pub mod test_support {
+    use super::*;
+
+    pub fn start_compatibility_camera(
+        path: &str,
+    ) -> Result<Box<dyn VideoCaptureSession>, VideoIoError> {
+        let capture = LinuxFfmpegCameraCapture::start_current(&PathBuf::from(path), 30, 1)
+            .map_err(VideoIoError::Adapter)?;
+        Ok(Box::new(LinuxRealtimeCaptureSession {
+            capture: LinuxRealtimeCapture::Ffmpeg(capture),
+            frame_interval_ns: Some(1_000_000_000 / 30),
+            last_delivered_timestamp_ns: None,
+        }))
     }
 }
 
@@ -888,6 +956,8 @@ fn bgra_video_format(width: u32, height: u32) -> Result<VideoFormat, String> {
 
 struct LinuxRealtimeEncoder {
     encoder: LinuxVideoEncoder,
+    target_width: u32,
+    target_height: u32,
     video_processor: Option<Box<dyn VideoProcessor>>,
     processing_notice: Option<String>,
     latest_processed_frame: Option<VideoFrame>,
@@ -926,16 +996,31 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
     }
 
     fn encode(&mut self, frame: &VideoFrame) -> Result<(), VideoIoError> {
+        let has_active_effects = self
+            .video_processor
+            .as_ref()
+            .is_some_and(|processor| !processor.is_passthrough());
+        let scaled_input = scale_frame_to_dimensions(
+            frame,
+            self.target_width,
+            self.target_height,
+            has_active_effects,
+        )?;
         let processed = if let Some(processor) = self
             .video_processor
             .as_mut()
             .filter(|processor| !processor.is_passthrough())
         {
-            let effect_input = cpu_frame_for_effects(frame)?;
+            let effect_input = cpu_frame_for_effects(&scaled_input)?;
             match processor.process(effect_input) {
                 Ok(processed) => {
                     self.processing_notice = None;
-                    processed
+                    scale_frame_to_dimensions(
+                        &processed,
+                        self.target_width,
+                        self.target_height,
+                        false,
+                    )?
                 }
                 Err(error) => {
                     let detail = format!("Linux video effect processing failed: {error}");
@@ -945,8 +1030,9 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
             }
         } else {
             // Preserve the native V4L2/Portal frame lease and avoid a CPU
-            // conversion entirely while the effects processor is bypassed.
-            frame.clone()
+            // conversion entirely while the effects processor is bypassed and
+            // dimensions already match the encoder target.
+            scaled_input
         };
         self.encoder
             .submit_video_frame(&processed)
@@ -989,6 +1075,246 @@ fn cpu_frame_for_effects(frame: &VideoFrame) -> Result<VideoFrame, VideoIoError>
     metadata.format = format;
     VideoFrame::from_cpu(metadata, Arc::from(preview.pixels))
         .map_err(|error| VideoIoError::Adapter(error.to_string()))
+}
+
+fn scale_frame_to_dimensions(
+    frame: &VideoFrame,
+    target_width: u32,
+    target_height: u32,
+    prefer_bgra: bool,
+) -> Result<VideoFrame, VideoIoError> {
+    let source_format = &frame.metadata().format;
+    if source_format.width == target_width && source_format.height == target_height {
+        return Ok(frame.clone());
+    }
+    if target_width == 0 || target_height == 0 {
+        return Err(VideoIoError::InvalidRequest(
+            "encoder target dimensions must be non-zero".into(),
+        ));
+    }
+    let src_w = source_format.width as usize;
+    let src_h = source_format.height as usize;
+    let dst_w = target_width as usize;
+    let dst_h = target_height as usize;
+    if src_w == 0 || src_h == 0 {
+        return Err(VideoIoError::InvalidRequest(
+            "source video frame dimensions must be non-zero".into(),
+        ));
+    }
+    if !prefer_bgra
+        && source_format.pixel_format == PixelFormat::Nv12
+        && dst_w.is_multiple_of(2)
+        && dst_h.is_multiple_of(2)
+        && src_w.is_multiple_of(2)
+        && src_h.is_multiple_of(2)
+    {
+        let planes = frame_planes(frame)?;
+        let y_src = *planes
+            .planes
+            .first()
+            .ok_or_else(|| VideoIoError::Adapter("NV12 frame has no luma plane".into()))?;
+        let uv_src = *planes
+            .planes
+            .get(1)
+            .ok_or_else(|| VideoIoError::Adapter("NV12 frame has no chroma plane".into()))?;
+        let y_stride = planes.strides[0];
+        let uv_stride = planes.strides[1];
+        let y_len = dst_w
+            .checked_mul(dst_h)
+            .ok_or_else(|| VideoIoError::InvalidRequest("scaled NV12 luma overflow".into()))?;
+        let uv_len = dst_w
+            .checked_mul(dst_h / 2)
+            .ok_or_else(|| VideoIoError::InvalidRequest("scaled NV12 chroma overflow".into()))?;
+        let mut storage = vec![0_u8; y_len + uv_len];
+        let (y_dst, uv_dst) = storage.split_at_mut(y_len);
+        scale_plane_bilinear_u8(y_src, y_stride, src_w, src_h, y_dst, dst_w, dst_h);
+        scale_nv12_uv_bilinear(
+            uv_src,
+            uv_stride,
+            src_w / 2,
+            src_h / 2,
+            uv_dst,
+            dst_w / 2,
+            dst_h / 2,
+        );
+        let mut metadata = frame.metadata().clone();
+        metadata.format = VideoFormat {
+            width: target_width,
+            height: target_height,
+            pixel_format: PixelFormat::Nv12,
+            bit_depth: 8,
+            colorimetry: source_format.colorimetry,
+            planes: vec![
+                VideoPlaneLayout {
+                    row_stride: dst_w,
+                    rows: dst_h,
+                    offset: Some(0),
+                },
+                VideoPlaneLayout {
+                    row_stride: dst_w,
+                    rows: dst_h / 2,
+                    offset: Some(y_len),
+                },
+            ],
+        };
+        return VideoFrame::from_cpu(metadata, Arc::from(storage))
+            .map_err(|error| VideoIoError::Adapter(error.to_string()));
+    }
+
+    let preview = copy_linux_frame_for_preview(frame)?;
+    let dst_bytes = dst_w
+        .checked_mul(dst_h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| VideoIoError::InvalidRequest("scaled BGRA buffer overflow".into()))?;
+    let mut scaled = vec![0_u8; dst_bytes];
+    scale_bgra_bilinear(
+        &preview.pixels,
+        preview.width as usize,
+        preview.height as usize,
+        &mut scaled,
+        dst_w,
+        dst_h,
+    );
+    let mut metadata = frame.metadata().clone();
+    metadata.format =
+        bgra_video_format(target_width, target_height).map_err(VideoIoError::Adapter)?;
+    VideoFrame::from_cpu(metadata, Arc::from(scaled))
+        .map_err(|error| VideoIoError::Adapter(error.to_string()))
+}
+
+fn scale_plane_bilinear_u8(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let x_step = if dst_w > 1 {
+        (((src_w - 1) as u64) << 16) / ((dst_w - 1) as u64)
+    } else {
+        0
+    };
+    let y_step = if dst_h > 1 {
+        (((src_h - 1) as u64) << 16) / ((dst_h - 1) as u64)
+    } else {
+        0
+    };
+    for dy in 0..dst_h {
+        let sy_fp = dy as u64 * y_step;
+        let sy0 = (sy_fp >> 16) as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let fy = (sy_fp & 0xffff) as u32;
+        let ify = 65536 - fy;
+        let row0 = &src[sy0 * src_stride..sy0 * src_stride + src_w];
+        let row1 = &src[sy1 * src_stride..sy1 * src_stride + src_w];
+        let out_row = &mut dst[dy * dst_w..(dy + 1) * dst_w];
+        for (dx, out) in out_row.iter_mut().enumerate() {
+            let sx_fp = dx as u64 * x_step;
+            let sx0 = (sx_fp >> 16) as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let fx = (sx_fp & 0xffff) as u32;
+            let ifx = 65536 - fx;
+            let top = (u32::from(row0[sx0]) * ifx + u32::from(row0[sx1]) * fx) >> 8;
+            let bot = (u32::from(row1[sx0]) * ifx + u32::from(row1[sx1]) * fx) >> 8;
+            *out = ((u64::from(top) * u64::from(ify) + u64::from(bot) * u64::from(fy)) >> 24) as u8;
+        }
+    }
+}
+
+fn scale_nv12_uv_bilinear(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let x_step = if dst_w > 1 {
+        (((src_w - 1) as u64) << 16) / ((dst_w - 1) as u64)
+    } else {
+        0
+    };
+    let y_step = if dst_h > 1 {
+        (((src_h - 1) as u64) << 16) / ((dst_h - 1) as u64)
+    } else {
+        0
+    };
+    for dy in 0..dst_h {
+        let sy_fp = dy as u64 * y_step;
+        let sy0 = (sy_fp >> 16) as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let fy = (sy_fp & 0xffff) as u32;
+        let ify = 65536 - fy;
+        let row0 = &src[sy0 * src_stride..sy0 * src_stride + src_w * 2];
+        let row1 = &src[sy1 * src_stride..sy1 * src_stride + src_w * 2];
+        let out_row = &mut dst[dy * dst_w * 2..(dy + 1) * dst_w * 2];
+        for dx in 0..dst_w {
+            let sx_fp = dx as u64 * x_step;
+            let sx0 = (sx_fp >> 16) as usize;
+            let sx1 = (sx0 + 1).min(src_w - 1);
+            let fx = (sx_fp & 0xffff) as u32;
+            let ifx = 65536 - fx;
+            for c in 0..2 {
+                let top =
+                    (u32::from(row0[sx0 * 2 + c]) * ifx + u32::from(row0[sx1 * 2 + c]) * fx) >> 8;
+                let bot =
+                    (u32::from(row1[sx0 * 2 + c]) * ifx + u32::from(row1[sx1 * 2 + c]) * fx) >> 8;
+                out_row[dx * 2 + c] = ((u64::from(top) * u64::from(ify)
+                    + u64::from(bot) * u64::from(fy))
+                    >> 24) as u8;
+            }
+        }
+    }
+}
+
+fn scale_bgra_bilinear(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+) {
+    let x_step = if dst_w > 1 {
+        (((src_w - 1) as u64) << 16) / ((dst_w - 1) as u64)
+    } else {
+        0
+    };
+    let y_step = if dst_h > 1 {
+        (((src_h - 1) as u64) << 16) / ((dst_h - 1) as u64)
+    } else {
+        0
+    };
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    for dy in 0..dst_h {
+        let sy_fp = dy as u64 * y_step;
+        let sy0 = (sy_fp >> 16) as usize;
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        let fy = (sy_fp & 0xffff) as u32;
+        let ify = 65536 - fy;
+        let row0 = &src[sy0 * src_stride..sy0 * src_stride + src_stride];
+        let row1 = &src[sy1 * src_stride..sy1 * src_stride + src_stride];
+        let out_row = &mut dst[dy * dst_stride..(dy + 1) * dst_stride];
+        for dx in 0..dst_w {
+            let sx_fp = dx as u64 * x_step;
+            let sx0 = (sx_fp >> 16) as usize * 4;
+            let sx1 = ((sx_fp >> 16) as usize + 1).min(src_w - 1) * 4;
+            let fx = (sx_fp & 0xffff) as u32;
+            let ifx = 65536 - fx;
+            let dst_idx = dx * 4;
+            for c in 0..4 {
+                let top = (u32::from(row0[sx0 + c]) * ifx + u32::from(row0[sx1 + c]) * fx) >> 8;
+                let bot = (u32::from(row1[sx0 + c]) * ifx + u32::from(row1[sx1 + c]) * fx) >> 8;
+                out_row[dst_idx + c] = ((u64::from(top) * u64::from(ify)
+                    + u64::from(bot) * u64::from(fy))
+                    >> 24) as u8;
+            }
+        }
+    }
 }
 
 struct LinuxRealtimeDecoder(LinuxVideoDecoder);
@@ -1188,6 +1514,14 @@ fn convert_yuv_to_bgra(
     let stride0 = planes.strides[0];
     let plane1 = planes.planes.get(1).copied();
     let stride1 = planes.strides.get(1).copied().unwrap_or_default();
+    if format.pixel_format == PixelFormat::Nv12 {
+        let uv_plane =
+            plane1.ok_or_else(|| VideoIoError::Adapter("NV12 frame has no chroma plane".into()))?;
+        convert_nv12_to_bgra_fast(
+            plane0, stride0, uv_plane, stride1, width, height, limited, bt709, output,
+        );
+        return Ok(());
+    }
     for y in 0..height {
         for x in 0..width {
             let (luma, u, v, depth10) = match format.pixel_format {
@@ -1266,4 +1600,69 @@ fn convert_yuv_to_bgra(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_nv12_to_bgra_fast(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    limited: bool,
+    bt709: bool,
+    output: &mut [u8],
+) {
+    // Fixed-point (Q10, scale = 1024) coefficients matching BT.709 / BT.601
+    // and limited (16..235) vs full (0..255) range.
+    let (y_mul, y_off, rv, gu, gv, bu) = if bt709 {
+        if limited {
+            (1192_i32, 16_i32, 1613_i32, -192_i32, -479_i32, 1900_i32)
+        } else {
+            (1024_i32, 0_i32, 1613_i32, -192_i32, -479_i32, 1900_i32)
+        }
+    } else if limited {
+        (1192_i32, 16_i32, 1436_i32, -352_i32, -731_i32, 1815_i32)
+    } else {
+        (1024_i32, 0_i32, 1436_i32, -352_i32, -731_i32, 1815_i32)
+    };
+    let row_bytes = width * 4;
+    for y in 0..height {
+        let y_row = &y_plane[y * y_stride..y * y_stride + width];
+        let uv_row = &uv_plane[(y / 2) * uv_stride..];
+        let out_row = &mut output[y * row_bytes..(y + 1) * row_bytes];
+        let pairs = width / 2;
+        for pair in 0..pairs {
+            let u = i32::from(uv_row[pair * 2]) - 128;
+            let v = i32::from(uv_row[pair * 2 + 1]) - 128;
+            let r_delta = rv * v;
+            let g_delta = gu * u + gv * v;
+            let b_delta = bu * u;
+
+            let y0 = (i32::from(y_row[pair * 2]) - y_off).max(0) * y_mul;
+            let o0 = pair * 8;
+            out_row[o0] = ((y0 + b_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 1] = ((y0 + g_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 2] = ((y0 + r_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 3] = 255;
+
+            let y1 = (i32::from(y_row[pair * 2 + 1]) - y_off).max(0) * y_mul;
+            out_row[o0 + 4] = ((y1 + b_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 5] = ((y1 + g_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 6] = ((y1 + r_delta + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o0 + 7] = 255;
+        }
+        if !width.is_multiple_of(2) {
+            let x = width - 1;
+            let u = i32::from(uv_row[(x / 2) * 2]) - 128;
+            let v = i32::from(uv_row[(x / 2) * 2 + 1]) - 128;
+            let luma = (i32::from(y_row[x]) - y_off).max(0) * y_mul;
+            let o = x * 4;
+            out_row[o] = ((luma + bu * u + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o + 1] = ((luma + gu * u + gv * v + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o + 2] = ((luma + rv * v + 512) >> 10).clamp(0, 255) as u8;
+            out_row[o + 3] = 255;
+        }
+    }
 }

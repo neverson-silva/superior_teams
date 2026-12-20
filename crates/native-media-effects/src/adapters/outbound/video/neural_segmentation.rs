@@ -71,21 +71,17 @@ pub(crate) fn calibrated_mask(
         )));
     }
 
-    // Gently suppress faint background haze (< 0.05) while preserving soft
-    // anti-aliased hair/finger transitions for the GPU Joint Bilateral refiner.
-    let data = alphas
-        .iter()
-        .map(|&raw| {
-            let p = if raw.is_finite() {
-                ((raw.clamp(0.0, 1.0) - 0.05) / 0.90).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            (p * 255.0).round() as u8
-        })
-        .collect();
+    // The graph already ends in sigmoid. Reject corrupt results so the next
+    // backend retries this exact frame instead of blurring the entire scene.
+    if alphas.iter().any(|x| !(0.0..=1.0).contains(x)) {
+        return Err(EffectsError::InferenceFailed(
+            "invalid sigmoid output".into(),
+        ));
+    }
+    let data = alphas.iter().map(|&v| (v * 255.).round() as u8).collect();
 
     Ok(SegmentationMask {
+        is_alpha_matte: false,
         width: width as u32,
         height: height as u32,
         timestamp_ns,
@@ -162,6 +158,31 @@ impl FrameInputPreprocessor {
     }
 
     pub(crate) fn prepare_input_nchw(
+        &mut self,
+        bytes: &[u8],
+        fmt: &VideoFormat,
+        mw: usize,
+        mh: usize,
+    ) -> Result<(), EffectsError> {
+        if fmt.width == 0 || fmt.height == 0 {
+            return Err(EffectsError::InvalidConfiguration("empty frame".into()));
+        }
+        #[cfg(debug_assertions)]
+        if crate::blur_trace() {
+            eprintln!(
+                "blur model={}x{} source={}x{} resize=stretch",
+                mw, mh, fmt.width, fmt.height
+            );
+        }
+        // This matches MediaPipe's ImageToTensorCalculator configuration for
+        // both bundled models: keep_aspect_ratio=false. Stretch the full camera
+        // frame to the model tensor, and later scale the full output mask back
+        // to the full frame. Letterboxing here changes the model's learned
+        // geometry and causes large foreground regions to disappear.
+        self.resize_input(bytes, fmt, mw, mh)
+    }
+
+    fn resize_input(
         &mut self,
         src_bytes: &[u8],
         fmt: &VideoFormat,
@@ -344,10 +365,10 @@ fn prepare_yuyv_nchw(
     let (green, blue) = rest.split_at_mut(pixels);
     const INV_255: f32 = 1.0 / 255.0;
     for model_y in 0..model_height {
-        let y = (model_y * height / model_height).min(height - 1);
+        let y = ((2 * model_y + 1) * height / (2 * model_height)).min(height - 1);
         let row_offset = plane.offset.unwrap_or(0) + y * plane.row_stride;
         for model_x in 0..model_width {
-            let x = (model_x * width / model_width).min(width - 1);
+            let x = ((2 * model_x + 1) * width / (2 * model_width)).min(width - 1);
             let pair_offset = row_offset + (x / 2) * 4;
             let y_byte = src[pair_offset + if x.is_multiple_of(2) { 0 } else { 2 }];
             let u = f32::from(src[pair_offset + 1]) - 128.0;
@@ -441,9 +462,9 @@ fn prepare_nv12_nchw(
     let uv_rows = h.div_ceil(2);
 
     if y_plane.row_stride < w
-        || uv_plane.row_stride < w
+        || uv_plane.row_stride < w.next_multiple_of(2)
         || src_bytes.len() < y_off + (h - 1) * y_plane.row_stride + w
-        || src_bytes.len() < uv_off + (uv_rows - 1) * uv_plane.row_stride + w
+        || src_bytes.len() < uv_off + (uv_rows - 1) * uv_plane.row_stride + w.next_multiple_of(2)
     {
         return Err(EffectsError::InvalidConfiguration(
             "NV12 frame buffer truncated".to_owned(),
@@ -539,4 +560,27 @@ impl PersonSegmentationPort for TractNeuralSegmenter {
     }
 
     fn reset(&mut self) {}
+}
+
+/// Reproduce the exact preprocessed tensor for offline inspection.
+#[cfg(debug_assertions)]
+pub fn inspect_input(
+    frame: &VideoFrame,
+    variant: SelfieModelVariant,
+) -> Result<image::RgbImage, EffectsError> {
+    let mut processor = FrameInputPreprocessor::new();
+    let (w, h) = variant.dims();
+    processor.prepare_input_nchw(
+        frame
+            .cpu_bytes()
+            .ok_or_else(|| EffectsError::UnsupportedFormat("expected CPU pixels".into()))?,
+        &frame.metadata().format,
+        w,
+        h,
+    )?;
+    Ok(image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+        image::Rgb(std::array::from_fn(|c| {
+            (processor.input()[(c * h + y as usize) * w + x as usize] * 255.).round() as u8
+        }))
+    }))
 }

@@ -16,7 +16,7 @@ use crate::{
     infrastructure::local::desktop_notifications::DesktopNotifications,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -31,8 +31,14 @@ pub(super) struct AppNotifications {
     events: mpsc::UnboundedSender<DesktopEvent>,
     #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
     custom_preview_tests: std::collections::HashSet<String>,
+    #[cfg(target_os = "linux")]
+    native_test_ids: HashSet<String>,
+    custom_fallback_notices: HashMap<String, Notice>,
     queue: NotificationQueue,
     pending_tests: HashMap<String, bool>,
+    test_notice_ids: HashSet<String>,
+    timeout_controls: HashMap<String, tokio::sync::watch::Sender<bool>>,
+    pending_reply_sends: HashMap<String, String>,
     generation: Option<u64>,
     call: Option<(String, String)>,
     quiet: bool,
@@ -66,8 +72,14 @@ impl AppNotifications {
             events: sender,
             #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
             custom_preview_tests: std::collections::HashSet::new(),
+            #[cfg(target_os = "linux")]
+            native_test_ids: HashSet::new(),
+            custom_fallback_notices: HashMap::new(),
             queue: NotificationQueue::default(),
             pending_tests: HashMap::new(),
+            test_notice_ids: HashSet::new(),
+            timeout_controls: HashMap::new(),
+            pending_reply_sends: HashMap::new(),
             generation: None,
             call: None,
             quiet: false,
@@ -138,6 +150,7 @@ impl AppRoot {
             ),
             sender_id: None,
             preview_enabled: self.notifications.preferences.preview,
+            is_message: false,
             sound,
             call: false,
             actions: Vec::new(),
@@ -256,15 +269,12 @@ impl AppRoot {
         let custom_window = self.notifications.custom_preview_tests.contains(&notice.id);
         #[cfg(all(target_os = "macos", not(feature = "dev-profiling")))]
         let custom_window = false;
+        if custom_window {
+            self.notifications.test_notice_ids.insert(id.clone());
+        }
         self.present_desktop_notice(notice, cx);
         if custom_window {
-            cx.spawn(async move |root, cx| {
-                cx.background_executor().timer(Duration::from_secs(7)).await;
-                let _ = root.update(cx, |root, cx| {
-                    root.close_custom_notification_window(&id, cx);
-                });
-            })
-            .detach();
+            self.schedule_desktop_notice_timeout(id, Duration::from_secs(7), cx);
         }
     }
 
@@ -323,6 +333,17 @@ impl AppRoot {
             for id in self.notifications.queue.reset() {
                 self.close_desktop_notice(&id, cx);
             }
+            let test_ids = self
+                .notifications
+                .test_notice_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            for id in test_ids {
+                self.notifications.pending_tests.remove(&id);
+                self.close_desktop_notice(&id, cx);
+            }
+            self.notifications.pending_reply_sends.clear();
             self.notifications.call = None;
             self.notifications.last_sound = None;
             self.notifications.generation = next_generation;
@@ -390,7 +411,15 @@ impl AppRoot {
                     if body.is_empty() { generic } else { body },
                 )
             } else {
-                (String::new(), generic)
+                (
+                    String::new(),
+                    tr(
+                        self.locale,
+                        "notification.messageSent",
+                        "Enviou uma mensagem",
+                    )
+                    .to_string(),
+                )
             };
             let actions = [
                 ("reply", "notification.reply", "Responder"),
@@ -408,6 +437,7 @@ impl AppRoot {
                     sender_name: Some(event.sender_name),
                     sender_id: event.sender_id,
                     preview_enabled: self.notifications.preferences.preview,
+                    is_message: true,
                     sound: self.notifications.preferences.sound,
                     call: false,
                     actions,
@@ -490,6 +520,7 @@ impl AppRoot {
                 sender_name: Some(data.caller_name.clone()),
                 sender_id: None,
                 preview_enabled: self.notifications.preferences.preview,
+                is_message: false,
                 sound: self.notifications.preferences.sound,
                 call: true,
                 actions,
@@ -528,20 +559,26 @@ impl AppRoot {
                 }
             }
             let id = notice.id.clone();
+            let call = notice.call;
             self.present_desktop_notice(notice, cx);
-            cx.spawn(async move |root, cx| {
-                cx.background_executor().timer(Duration::from_secs(7)).await;
-                let _ = root.update(cx, |root, cx| {
-                    root.close_custom_notification_window(&id, cx);
-                    root.notifications.queue.release_slot(&id);
-                    root.drain_desktop_notifications(cx);
-                });
-            })
-            .detach();
+            if !call {
+                self.schedule_desktop_notice_timeout(id, Duration::from_secs(7), cx);
+            }
         }
     }
 
-    fn present_desktop_notice(&mut self, notice: Notice, _cx: &mut Context<Self>) {
+    fn present_desktop_notice(&mut self, mut notice: Notice, _cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if notice.is_message && !notice.preview_enabled {
+            // The notification engine removes message content before deciding
+            // between a custom surface and an OS-managed backend.
+            let fallback_body = tr(
+                self.locale,
+                "notification.messageSent",
+                "Enviou uma mensagem",
+            );
+            notice.sanitize_hidden_message_preview(&fallback_body);
+        }
         #[cfg(target_os = "macos")]
         {
             #[cfg(feature = "dev-profiling")]
@@ -553,12 +590,84 @@ impl AppRoot {
         }
 
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        self.open_custom_desktop_notice(notice, _cx);
+        {
+            let resolution = crate::ui::windowing::notification_policy::resolve_system_position(
+                _cx.compositor_name(),
+            );
+            #[cfg(debug_assertions)]
+            tracing::info!(
+                target: "superior_teams::notification",
+                event = "backend_resolved",
+                position = ?resolution.position,
+                source = ?resolution.source,
+                compositor = _cx.compositor_name(),
+                backend = if resolution.position.is_system_managed() { "native" } else { "custom" },
+            );
+            if resolution.position.is_system_managed() {
+                #[cfg(target_os = "linux")]
+                if self.notifications.pending_tests.contains_key(&notice.id) {
+                    self.notifications.native_test_ids.insert(notice.id.clone());
+                }
+                self.notifications.desktop.show(notice);
+                return;
+            }
+            self.notifications
+                .custom_fallback_notices
+                .insert(notice.id.clone(), notice.clone());
+            self.open_custom_desktop_notice(notice, _cx);
+        }
     }
 
     fn close_desktop_notice(&mut self, id: &str, cx: &mut Context<Self>) {
         self.notifications.desktop.close(id);
+        self.notifications.timeout_controls.remove(id);
+        self.notifications.test_notice_ids.remove(id);
+        #[cfg(target_os = "linux")]
+        self.notifications.native_test_ids.remove(id);
+        self.notifications.custom_fallback_notices.remove(id);
         self.close_custom_notification_window(id, cx);
+    }
+
+    fn schedule_desktop_notice_timeout(
+        &mut self,
+        id: String,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let (control, mut changes) = tokio::sync::watch::channel(false);
+        self.notifications
+            .timeout_controls
+            .insert(id.clone(), control);
+        cx.spawn(async move |root, cx| {
+            let mut remaining = duration;
+            loop {
+                while *changes.borrow() {
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+                let started = Instant::now();
+                tokio::select! {
+                    _ = cx.background_executor().timer(remaining) => {
+                        let _ = root.update(cx, |root, cx| {
+                            root.close_desktop_notice(&id, cx);
+                            root.notifications.queue.release_slot(&id);
+                            root.drain_desktop_notifications(cx);
+                        });
+                        return;
+                    }
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if *changes.borrow() {
+                            remaining = remaining.saturating_sub(started.elapsed());
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     #[cfg(any(
@@ -572,9 +681,19 @@ impl AppRoot {
         let Some(window) = self.desktop_notification_windows.remove(id) else {
             return;
         };
-        cx.defer(move |cx| {
+        let delay = if cx.reduce_motion() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(150)
+        };
+        let _ = window.update(cx, |view, _, cx| view.set_closing(true, cx));
+        cx.spawn(async move |_, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let _ = window.update(cx, |_, window, _| window.remove_window());
-        });
+        })
+        .detach();
     }
 
     #[cfg(all(target_os = "macos", not(feature = "dev-profiling")))]
@@ -586,17 +705,13 @@ impl AppRoot {
         all(target_os = "macos", feature = "dev-profiling")
     ))]
     fn open_custom_desktop_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
-        use crate::ui::windowing::notification_placement::system_notification_position;
-        #[cfg(target_os = "linux")]
-        use crate::ui::windowing::notification_placement::{
-            NotificationHorizontal, NotificationVertical,
-        };
+        use crate::ui::windowing::notification_policy::resolve_system_position;
         #[cfg(target_os = "linux")]
         use gpui::WindowDecorations;
         use gpui::{WindowBounds, WindowOptions};
 
         let (width, height) = crate::ui::notifications::notification_window_size(&notice);
-        let position = system_notification_position();
+        let position = resolve_system_position(cx.compositor_name()).position;
         let display = cx
             .displays()
             .into_iter()
@@ -607,14 +722,21 @@ impl AppRoot {
             .as_ref()
             .map(|display| display.visible_bounds())
             .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))));
+        let full_bounds = display
+            .as_ref()
+            .map(|display| display.bounds())
+            .unwrap_or(visible);
         let stack_index = self.notifications.queue.visible_count().saturating_sub(1);
-        let bounds = position.stacked_window_bounds(
+        let Some(bounds) = position.stacked_window_bounds(
             visible,
             size(px(width), px(height)),
             px(0.),
             stack_index,
             px(10.),
-        );
+        ) else {
+            self.notifications.desktop.show(notice);
+            return;
+        };
         let role = WindowRole::DesktopNotification;
         let options = |bounds| {
             let mut options = WindowOptions {
@@ -641,42 +763,54 @@ impl AppRoot {
         #[cfg(target_os = "linux")]
         let (window_options, fallback_options) = {
             use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
-            if cx.compositor_name() == "Wayland" {
+            if crate::ui::windowing::notification_policy::compositor_uses_wayland(
+                cx.compositor_name(),
+            ) {
                 let mut anchor = Anchor::empty();
-                match position.horizontal {
-                    NotificationHorizontal::Left => anchor |= Anchor::LEFT,
-                    NotificationHorizontal::Right => anchor |= Anchor::RIGHT,
-                    NotificationHorizontal::Center => anchor |= Anchor::LEFT | Anchor::RIGHT,
+                let (top_edge, right_edge, bottom_edge, left_edge) = position
+                    .layer_shell_edges()
+                    .unwrap_or((false, false, false, false));
+                if top_edge {
+                    anchor |= Anchor::TOP;
                 }
-                match position.vertical {
-                    NotificationVertical::Top => anchor |= Anchor::TOP,
-                    NotificationVertical::Bottom => anchor |= Anchor::BOTTOM,
+                if right_edge {
+                    anchor |= Anchor::RIGHT;
                 }
-                let edge = px(0.);
-                let centered_margin = ((visible.size.width - px(width)).max(px(0.))) / 2.;
+                if bottom_edge {
+                    anchor |= Anchor::BOTTOM;
+                }
+                if left_edge {
+                    anchor |= Anchor::LEFT;
+                }
+                let safe_left = (visible.origin.x - full_bounds.origin.x).max(px(0.));
+                let safe_top = (visible.origin.y - full_bounds.origin.y).max(px(0.));
+                let safe_right = (full_bounds.origin.x + full_bounds.size.width
+                    - visible.origin.x
+                    - visible.size.width)
+                    .max(px(0.));
+                let safe_bottom = (full_bounds.origin.y + full_bounds.size.height
+                    - visible.origin.y
+                    - visible.size.height)
+                    .max(px(0.));
                 let stack_offset = px((height + 10.) * stack_index as f32);
                 let zero = px(0.);
-                let top = if position.vertical == NotificationVertical::Top {
-                    edge + stack_offset
+                let top = if top_edge {
+                    safe_top + stack_offset
                 } else {
                     zero
                 };
-                let right = if position.horizontal == NotificationHorizontal::Right {
-                    edge
-                } else if position.horizontal == NotificationHorizontal::Center {
-                    centered_margin
+                let right = if right_edge && !position.is_horizontally_centered() {
+                    safe_right
                 } else {
                     zero
                 };
-                let bottom = if position.vertical == NotificationVertical::Bottom {
-                    edge + stack_offset
+                let bottom = if bottom_edge {
+                    safe_bottom + stack_offset
                 } else {
                     zero
                 };
-                let left = if position.horizontal == NotificationHorizontal::Left {
-                    edge
-                } else if position.horizontal == NotificationHorizontal::Center {
-                    centered_margin
+                let left = if left_edge && !position.is_horizontally_centered() {
+                    safe_left
                 } else {
                     zero
                 };
@@ -689,7 +823,10 @@ impl AppRoot {
                     keyboard_interactivity: KeyboardInteractivity::OnDemand,
                     ..Default::default()
                 });
-                (layer_options, Some(popup_options))
+                // An ordinary XDG toplevel cannot honor our desktop policy.
+                // A failure is reported to the notification engine for native
+                // fallback instead of opening a centered or misleading window.
+                (layer_options, None)
             } else {
                 (popup_options, None)
             }
@@ -745,10 +882,10 @@ impl AppRoot {
             move |root, handle, _| {
                 if let Some(handle) = handle {
                     root.desktop_notification_windows
-                        .insert(finish_id.clone(), gpui::AnyWindowHandle::from(handle));
+                        .insert(finish_id.clone(), handle);
                     let _ = finish_sender.send(DesktopEvent::Shown(finish_id));
                 } else {
-                    let _ = finish_sender.send(DesktopEvent::Closed(finish_id));
+                    let _ = finish_sender.send(DesktopEvent::CustomFailed(finish_id));
                 }
             },
             cx,
@@ -759,10 +896,114 @@ impl AppRoot {
         let _profile = crate::dev_profiling::profile_scope(
             "ui.app.root.notifications.handle_desktop_notification",
         );
+        if let DesktopEvent::CustomFailed(id) = &event {
+            #[cfg(debug_assertions)]
+            tracing::warn!(
+                target: "superior_teams::notification",
+                event = "custom_backend_failed",
+                fallback = "fastframe_native",
+                reason = "custom_window_creation_or_positioning_failed",
+            );
+            if let Some(notice) = self.notifications.custom_fallback_notices.get(id).cloned() {
+                #[cfg(target_os = "linux")]
+                if crate::ui::windowing::notification_policy::compositor_uses_wayland(
+                    cx.compositor_name(),
+                ) {
+                    let position =
+                        crate::ui::windowing::notification_policy::resolve_system_position(
+                            cx.compositor_name(),
+                        )
+                        .position;
+                    let reply_placeholder = tr(
+                        self.locale,
+                        "notification.quickReplyPlaceholder",
+                        "Envie uma resposta rápida",
+                    );
+                    if self
+                        .notifications
+                        .desktop
+                        .show_xwayland_custom(
+                            &notice,
+                            position,
+                            self.theme,
+                            reply_placeholder.as_ref(),
+                        )
+                        .is_ok()
+                    {
+                        tracing::info!(
+                            target: "superior_teams::notification",
+                            event = "backend_resolved",
+                            backend = "gtk4_xwayland",
+                            position = ?position,
+                            source = "desktop_policy",
+                        );
+                        return;
+                    }
+                }
+                self.notifications.custom_fallback_notices.remove(id);
+                self.show_native_notification_fallback(id, notice);
+            } else {
+                self.close_desktop_notice(id, cx);
+                self.notifications.pending_tests.remove(id);
+            }
+            return;
+        }
+        if let DesktopEvent::CustomUnavailable(id) = &event {
+            #[cfg(debug_assertions)]
+            tracing::warn!(
+                target: "superior_teams::notification",
+                event = "custom_backend_unavailable",
+                backend = "gtk4_xwayland",
+                fallback = "fastframe_native",
+            );
+            if let Some(notice) = self.notifications.custom_fallback_notices.remove(id) {
+                self.show_native_notification_fallback(id, notice);
+            } else {
+                self.close_desktop_notice(id, cx);
+                self.notifications.pending_tests.remove(id);
+            }
+            return;
+        }
         match &event {
+            DesktopEvent::TimeoutPaused {
+                id,
+                paused: should_pause,
+            } => {
+                if let Some(control) = self.notifications.timeout_controls.get(id) {
+                    let _ = control.send_if_modified(|current| {
+                        if *current == *should_pause {
+                            false
+                        } else {
+                            *current = *should_pause;
+                            true
+                        }
+                    });
+                }
+                return;
+            }
             DesktopEvent::Shown(id) => {
                 if let Some(settings_needed) = self.notifications.pending_tests.remove(id) {
-                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = settings_needed;
+                        let key = if self.notifications.native_test_ids.remove(id) {
+                            "notification.testSentNative"
+                        } else {
+                            "notification.testSentLinux"
+                        };
+                        self.set_notification_test_feedback(
+                            key,
+                            if key == "notification.testSentNative" {
+                                "O sistema aceitou a notificação. A apresentação depende das configurações do ambiente gráfico."
+                            } else {
+                                "A notificação personalizada foi exibida pelo Superior Teams."
+                            },
+                            false,
+                            cx,
+                        );
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
                     {
                         let _ = settings_needed;
                         self.set_notification_test_feedback(
@@ -807,6 +1048,7 @@ impl AppRoot {
             }
             DesktopEvent::Closed(id) => {
                 if self.notifications.pending_tests.remove(id).is_some() {
+                    self.close_desktop_notice(id, cx);
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
                     {
                         self.set_notification_test_feedback(
@@ -841,8 +1083,12 @@ impl AppRoot {
             }
             DesktopEvent::Action { id, .. } => {
                 if self.notifications.pending_tests.remove(id).is_some() {
+                    self.close_desktop_notice(id, cx);
                     return;
                 }
+            }
+            DesktopEvent::CustomFailed(_) | DesktopEvent::CustomUnavailable(_) => {
+                unreachable!("handled above")
             }
         }
         if self.backend.rust().auth_state != AUTHENTICATED
@@ -865,12 +1111,58 @@ impl AppRoot {
             DesktopEvent::Closed(id) => {
                 self.notifications.queue.remove(&id);
                 self.close_desktop_notice(&id, cx);
+                self.drain_desktop_notifications(cx);
             }
             DesktopEvent::Action { id, action, reply } => {
-                self.close_desktop_notice(&id, cx);
                 let Some(target) = self.notifications.queue.target(&id).cloned() else {
+                    self.close_desktop_notice(&id, cx);
+                    self.notifications.queue.remove(&id);
+                    self.drain_desktop_notifications(cx);
                     return;
                 };
+                if action == "reply"
+                    && let Target::Message { chat_id, .. } = &target
+                {
+                    let Some(text) = reply else {
+                        self.close_desktop_notice(&id, cx);
+                        self.notifications.queue.remove(&id);
+                        self.drain_desktop_notifications(cx);
+                        return;
+                    };
+                    let text: String = text.trim().chars().take(4000).collect();
+                    if text.is_empty() {
+                        if let Some(window) = self.desktop_notification_windows.get(&id) {
+                            let _ =
+                                window.update(cx, |view, _, cx| view.set_reply_sending(false, cx));
+                        }
+                        return;
+                    }
+                    if self
+                        .notifications
+                        .pending_reply_sends
+                        .values()
+                        .any(|pending| pending == &id)
+                    {
+                        return;
+                    }
+                    if let Some(window) = self.desktop_notification_windows.get(&id) {
+                        let _ = window.update(cx, |view, _, cx| view.set_reply_sending(true, cx));
+                    }
+                    let client_message_id = format!("local:{}", uuid::Uuid::new_v4());
+                    self.notifications
+                        .pending_reply_sends
+                        .insert(client_message_id.clone(), id.clone());
+                    Pin::new(&mut self.backend).send_message(
+                        chat_id.clone(),
+                        text,
+                        "[]".into(),
+                        false,
+                        client_message_id,
+                    );
+                    return;
+                }
+                self.close_desktop_notice(&id, cx);
+                self.notifications.queue.remove(&id);
                 match target {
                     Target::Message {
                         chat_id,
@@ -879,23 +1171,6 @@ impl AppRoot {
                     } => match action.as_str() {
                         "hide" => self.hide_desktop_messages(cx),
                         "read" => {
-                            Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
-                            self.clear_chat_notifications(&chat_id, cx);
-                        }
-                        "reply" if reply.as_ref().is_some_and(|text| !text.trim().is_empty()) => {
-                            let text: String = reply
-                                .unwrap_or_default()
-                                .trim()
-                                .chars()
-                                .take(4000)
-                                .collect();
-                            Pin::new(&mut self.backend).send_message(
-                                chat_id.clone(),
-                                text,
-                                "[]".into(),
-                                false,
-                                uuid::Uuid::new_v4().to_string(),
-                            );
                             Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
                             self.clear_chat_notifications(&chat_id, cx);
                         }
@@ -961,9 +1236,83 @@ impl AppRoot {
                         }
                     }
                 }
+                self.drain_desktop_notifications(cx);
+            }
+            DesktopEvent::TimeoutPaused { .. } => {
+                unreachable!("timeout pause events returned above")
+            }
+            DesktopEvent::CustomFailed(_) | DesktopEvent::CustomUnavailable(_) => {
+                unreachable!("handled above")
             }
         }
         self.drain_desktop_notifications(cx);
+    }
+
+    fn show_native_notification_fallback(&mut self, id: &str, notice: Notice) {
+        #[cfg(target_os = "linux")]
+        if self.notifications.pending_tests.contains_key(id) {
+            self.notifications.native_test_ids.insert(id.to_owned());
+        }
+        self.notifications.desktop.show(notice);
+    }
+
+    pub(super) fn handle_notification_reply_results(
+        &mut self,
+        updates: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        for update in updates {
+            let Ok(result) = serde_json::from_str::<serde_json::Value>(update) else {
+                continue;
+            };
+            let client_message_id = result
+                .get("clientMessageId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let Some(notification_id) = self
+                .notifications
+                .pending_reply_sends
+                .remove(client_message_id)
+            else {
+                continue;
+            };
+            let failed = result
+                .get("failed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+                || result.get("message").is_none_or(serde_json::Value::is_null);
+            if failed {
+                let issue = result
+                    .get("issue")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|issue| format_backend_issue(self.locale, issue))
+                    .and_then(non_empty)
+                    .unwrap_or_else(|| {
+                        tr(
+                            self.locale,
+                            "notification.replyFailed",
+                            "Não foi possível enviar. Tente novamente.",
+                        )
+                        .to_string()
+                    });
+                if let Some(window) = self.desktop_notification_windows.get(&notification_id) {
+                    let _ = window.update(cx, |view, _, cx| view.set_reply_error(issue, cx));
+                }
+                continue;
+            }
+
+            if let Some(Target::Message { chat_id, .. }) =
+                self.notifications.queue.target(&notification_id).cloned()
+            {
+                self.close_desktop_notice(&notification_id, cx);
+                self.notifications.queue.remove(&notification_id);
+                Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
+                self.clear_chat_notifications(&chat_id, cx);
+                self.drain_desktop_notifications(cx);
+            } else {
+                self.close_desktop_notice(&notification_id, cx);
+            }
+        }
     }
 
     pub(super) fn shutdown_desktop_notifications(&mut self, cx: &mut Context<Self>) {
@@ -980,6 +1329,23 @@ impl AppRoot {
 
     pub(super) fn hide_desktop_messages(&mut self, cx: &mut Context<Self>) {
         for id in self.notifications.queue.clear_messages() {
+            self.close_desktop_notice(&id, cx);
+        }
+    }
+
+    pub(super) fn close_stale_desktop_notices(&mut self, cx: &mut Context<Self>) {
+        let test_ids = self
+            .notifications
+            .test_notice_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in test_ids {
+            self.notifications.pending_tests.remove(&id);
+            self.close_desktop_notice(&id, cx);
+        }
+        if let Some((_, id)) = self.notifications.call.take() {
+            self.notifications.queue.remove(&id);
             self.close_desktop_notice(&id, cx);
         }
     }

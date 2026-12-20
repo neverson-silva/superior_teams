@@ -5,8 +5,12 @@ pub(crate) const DESKTOP_APP_ID: &str = "com.superiorteams.SuperiorTeams";
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod native;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "linux")]
+mod xwayland;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::DesktopNotifications;

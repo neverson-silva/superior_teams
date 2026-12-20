@@ -54,7 +54,7 @@ struct X11InputShape {
 /// the transparent inset; the wrapped application root keeps its own layout.
 #[derive(Default)]
 pub(crate) struct LinuxWindowFrame {
-    last_wayland_region: Option<AppliedInputRegion>,
+    last_wayland_region: Option<(gpui::WindowId, AppliedInputRegion)>,
     x11: X11InputShape,
 }
 
@@ -66,7 +66,9 @@ impl LinuxWindowFrame {
         theme: crate::ui::theme::Theme,
     ) -> AnyElement {
         let decorations = window.window_decorations();
-        let window_size = window.window_bounds().get_bounds().size;
+        // On Wayland, maximized and fullscreen window bounds hold the
+        // restore geometry. Input regions use the current surface size.
+        let window_size = window.viewport_size();
         let scale_factor = window.scale_factor().max(f32::EPSILON);
 
         let Decorations::Client { tiling } = decorations else {
@@ -202,10 +204,22 @@ impl LinuxWindowFrame {
                 self.apply_x11_input_region(handle.window.get(), region, window_size, scale_factor)
             }
             RawWindowHandle::Wayland(_) => {
-                if self.last_wayland_region.as_ref() == Some(&region) {
+                let window_id = window.window_handle().window_id();
+                if self
+                    .last_wayland_region
+                    .as_ref()
+                    .is_some_and(|(last_window_id, last_region)| {
+                        *last_window_id == window_id && last_region == &region
+                    })
+                {
                     return true;
                 }
                 match &region {
+                    // An empty Wayland region passes every click to the window
+                    // behind us. Leave the surface interactive during layout.
+                    AppliedInputRegion::Client(rectangles) if rectangles.is_empty() => {
+                        window.set_input_region(None);
+                    }
                     AppliedInputRegion::Client(rectangles) => {
                         let bounds = rectangles
                             .iter()
@@ -216,7 +230,7 @@ impl LinuxWindowFrame {
                     }
                     AppliedInputRegion::Server => window.set_input_region(None),
                 }
-                self.last_wayland_region = Some(region);
+                self.last_wayland_region = Some((window_id, region));
                 true
             }
             _ => false,

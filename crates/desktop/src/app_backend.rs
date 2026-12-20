@@ -626,7 +626,7 @@ impl Default for AppBackendRust {
                     .video()
                     .set_mask_policy(native_media_effects::MaskPolicy {
                         max_mask_age_ms: 0,
-                        temporal_smoothing: 0.25,
+                        temporal_smoothing: if cfg!(target_os = "linux") { 0.0 } else { 0.25 },
                         fail_closed: false,
                     });
                 fx

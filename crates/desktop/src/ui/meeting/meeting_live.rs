@@ -19,11 +19,13 @@ use crate::ui::{
     },
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, ClipboardItem, Context, Entity, FontWeight,
+    Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, Entity, FontWeight,
     HighlightStyle, ImageSource, InteractiveElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollHandle, StyledText, Window,
-    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size,
 };
+#[cfg(feature = "dev-profiling")]
+use std::cell::RefCell;
 use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet},
@@ -232,6 +234,119 @@ fn picture_in_picture_layout(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeetingLiveRect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MeetingLiveLayout {
+    titlebar: MeetingLiveRect,
+    toolbar: MeetingLiveRect,
+    content: MeetingLiveRect,
+    stage: MeetingLiveRect,
+    people_panel: MeetingLiveRect,
+}
+
+/// Resolves the live meeting's vertical regions in GPUI logical pixels.
+/// The supplied size must be the app content viewport, after any Linux frame
+/// inset has been removed by `Window::inner_window_bounds`.
+fn meeting_live_layout(
+    width: f32,
+    height: f32,
+    titlebar_height: f32,
+    toolbar_height: f32,
+    people_panel_width: f32,
+) -> MeetingLiveLayout {
+    let width = width.max(0.0);
+    let height = height.max(0.0);
+    let titlebar_height = titlebar_height.max(0.0);
+    let toolbar_height = toolbar_height.max(0.0);
+    let content_y = titlebar_height + toolbar_height;
+    let content_height = (height - content_y).max(0.0);
+    let people_panel_width = people_panel_width.clamp(0.0, width);
+    let stage_width = width - people_panel_width;
+
+    MeetingLiveLayout {
+        titlebar: MeetingLiveRect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: titlebar_height,
+        },
+        toolbar: MeetingLiveRect {
+            x: 0.0,
+            y: titlebar_height,
+            width,
+            height: toolbar_height,
+        },
+        content: MeetingLiveRect {
+            x: 0.0,
+            y: content_y,
+            width,
+            height: content_height,
+        },
+        stage: MeetingLiveRect {
+            x: 0.0,
+            y: content_y,
+            width: stage_width,
+            height: content_height,
+        },
+        people_panel: MeetingLiveRect {
+            x: stage_width,
+            y: content_y,
+            width: people_panel_width,
+            height: content_height,
+        },
+    }
+}
+
+fn meeting_frame_content_bounds(
+    outer: MeetingLiveRect,
+    frame_inner: MeetingLiveRect,
+) -> MeetingLiveRect {
+    const FRAME_BORDER_POINTS: f32 = 1.0;
+    let border_left = if frame_inner.x > outer.x {
+        FRAME_BORDER_POINTS
+    } else {
+        0.0
+    };
+    let border_top = if frame_inner.y > outer.y {
+        FRAME_BORDER_POINTS
+    } else {
+        0.0
+    };
+    let border_right = if frame_inner.x + frame_inner.width < outer.x + outer.width {
+        FRAME_BORDER_POINTS
+    } else {
+        0.0
+    };
+    let border_bottom = if frame_inner.y + frame_inner.height < outer.y + outer.height {
+        FRAME_BORDER_POINTS
+    } else {
+        0.0
+    };
+
+    MeetingLiveRect {
+        x: frame_inner.x + border_left,
+        y: frame_inner.y + border_top,
+        width: (frame_inner.width - border_left - border_right).max(0.0),
+        height: (frame_inner.height - border_top - border_bottom).max(0.0),
+    }
+}
+
+fn meeting_live_rect_from_bounds(bounds: Bounds<Pixels>) -> MeetingLiveRect {
+    MeetingLiveRect {
+        x: bounds.origin.x / px(1.0),
+        y: bounds.origin.y / px(1.0),
+        width: bounds.size.width / px(1.0),
+        height: bounds.size.height / px(1.0),
+    }
+}
+
 fn participant_label_content_width(tile_width: f32) -> f32 {
     (tile_width - 24.0).max(0.0)
 }
@@ -388,6 +503,10 @@ pub struct MeetingLive {
     pub remote_screen_image: Option<Arc<RenderImage>>,
     participant_video_frames: HashMap<String, Arc<RenderImage>>,
     meeting_layout_cache: Option<(MeetingLayoutRequest, MeetingLayoutResult)>,
+    #[cfg(feature = "dev-profiling")]
+    last_layout_diagnostic: Option<[u32; 14]>,
+    #[cfg(feature = "dev-profiling")]
+    layout_probe_bounds: Rc<RefCell<HashMap<&'static str, [u32; 4]>>>,
     display_mode: MeetingDisplayMode,
     /// A local viewing preference; it is intentionally not sent to other attendees.
     pinned_participant_id: Option<String>,
@@ -667,7 +786,7 @@ mod tests {
     use super::{
         MeetingElapsedClock, MeetingLive, MeetingMoreSubmenu, MeetingPanel, MeetingParticipant,
         MeetingPopup, ParticipantCameraState, ParticipantIdentityTrust, ParticipantMicrophoneState,
-        ParticipantVideoPresentationState, directory_name_highlight,
+        ParticipantVideoPresentationState, directory_name_highlight, meeting_live_layout,
         participant_label_content_width, participant_video_presentation_state,
         picture_in_picture_layout,
     };
@@ -708,6 +827,74 @@ mod tests {
         assert!((stage.width / stage.height - 16.0 / 9.0).abs() < 0.001);
         assert_eq!(stage.right_inset, 8.0);
         assert_eq!(stage.bottom_inset, 8.0);
+    }
+
+    #[test]
+    fn live_stage_starts_after_fixed_titlebar_and_toolbar_inside_frame_content() {
+        // A 32pt inset and 1pt border on each edge leave this content viewport.
+        let layout = meeting_live_layout(1114.0, 714.0, 30.0, 68.0, 0.0);
+
+        assert_eq!(layout.titlebar.y, 0.0);
+        assert_eq!(layout.titlebar.height, 30.0);
+        assert_eq!(layout.toolbar.y, layout.titlebar.y + layout.titlebar.height);
+        assert_eq!(layout.toolbar.height, 68.0);
+        assert_eq!(layout.stage.y, layout.toolbar.y + layout.toolbar.height);
+        assert_eq!(layout.stage.height, 616.0);
+        assert_eq!(layout.stage.y + layout.stage.height, 714.0);
+    }
+
+    #[test]
+    fn frame_content_bounds_exclude_client_border_as_well_as_transparent_inset() {
+        let content = super::meeting_frame_content_bounds(
+            super::MeetingLiveRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1180.0,
+                height: 780.0,
+            },
+            super::MeetingLiveRect {
+                x: 32.0,
+                y: 32.0,
+                width: 1116.0,
+                height: 716.0,
+            },
+        );
+
+        assert_eq!(content.x, 33.0);
+        assert_eq!(content.y, 33.0);
+        assert_eq!(content.width, 1114.0);
+        assert_eq!(content.height, 714.0);
+    }
+
+    #[test]
+    fn people_panel_reduces_stage_width_without_changing_vertical_bounds() {
+        let layout = meeting_live_layout(1114.0, 714.0, 30.0, 68.0, 352.0);
+
+        assert_eq!(layout.stage.width, 762.0);
+        assert_eq!(layout.people_panel.x, layout.stage.x + layout.stage.width);
+        assert_eq!(layout.people_panel.width, 352.0);
+        assert_eq!(layout.people_panel.y, layout.stage.y);
+        assert_eq!(layout.people_panel.height, layout.stage.height);
+    }
+
+    #[test]
+    fn local_preview_fits_inside_the_resolved_stage() {
+        let layout = meeting_live_layout(1114.0, 714.0, 30.0, 68.0, 0.0);
+        let preview = picture_in_picture_layout(layout.stage.width, layout.stage.height, 0.0);
+
+        assert!(layout.stage.y >= layout.toolbar.y + layout.toolbar.height);
+        assert!(preview.width + preview.right_inset <= layout.stage.width);
+        assert!(preview.height + preview.bottom_inset <= layout.stage.height);
+    }
+
+    #[test]
+    fn toolbar_logical_dimensions_do_not_depend_on_monitor_scale() {
+        for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+            let layout = meeting_live_layout(1114.0, 714.0, 30.0, 68.0, 0.0);
+            let physical_height = layout.toolbar.height * scale_factor;
+            assert!((physical_height / scale_factor - 68.0).abs() < 0.001);
+            assert_eq!(layout.stage.y, 98.0);
+        }
     }
 
     #[test]
@@ -994,6 +1181,10 @@ impl Default for MeetingLive {
             remote_screen_image: None,
             participant_video_frames: HashMap::new(),
             meeting_layout_cache: None,
+            #[cfg(feature = "dev-profiling")]
+            last_layout_diagnostic: None,
+            #[cfg(feature = "dev-profiling")]
+            layout_probe_bounds: Rc::default(),
             display_mode: MeetingDisplayMode::Gallery,
             pinned_participant_id: None,
             gallery_at_top: true,
@@ -2481,7 +2672,11 @@ impl Render for MeetingLive {
         } else {
             0.
         };
-        let toolbar_height = meeting_layout::TOOLBAR_HEIGHT_POINTS;
+        let toolbar_height = if cfg!(target_os = "linux") {
+            meeting_layout::LINUX_TOOLBAR_HEIGHT_POINTS
+        } else {
+            meeting_layout::TOOLBAR_HEIGHT_POINTS
+        };
         let toolbar_control_height = meeting_layout::TOOLBAR_CONTROL_HEIGHT_POINTS
             .max(32.)
             .min((toolbar_height - 6.).max(1.));
@@ -2490,7 +2685,30 @@ impl Render for MeetingLive {
         let toolbar_label_line_height = meeting_layout::TOOLBAR_LABEL_LINE_HEIGHT_POINTS;
         let toolbar_status_icon_size = meeting_layout::TOOLBAR_STATUS_ICON_SIZE_POINTS;
         let toolbar_timer_font_size = meeting_layout::TOOLBAR_TIMER_FONT_SIZE_POINTS;
-        let window_width = window.bounds().size.width / px(1.);
+        // LinuxWindowFrame applies a client inset before laying out this view.
+        // `bounds()` still includes that transparent frame and shadow area, so
+        // using it here gives the video stage more height and width than GPUI
+        // can allocate. Use the exact inset-adjusted surface bounds on Linux.
+        let window_bounds = window.bounds();
+        let content_bounds =
+            if cfg!(target_os = "linux") && !window.is_maximized() && !window.is_fullscreen() {
+                let frame_inner = window.inner_window_bounds().get_bounds();
+                let content_rect = meeting_frame_content_bounds(
+                    meeting_live_rect_from_bounds(window_bounds),
+                    meeting_live_rect_from_bounds(frame_inner),
+                );
+                Bounds::new(
+                    point(px(content_rect.x), px(content_rect.y)),
+                    size(px(content_rect.width), px(content_rect.height)),
+                )
+            } else {
+                // Maximized/fullscreen GPUI inner_window_bounds contains restore
+                // geometry on Linux. The client frame has no inset in these states,
+                // so the current drawable bounds are the exact content viewport.
+                window_bounds
+            };
+        let window_width = content_bounds.size.width / px(1.);
+        let window_height = content_bounds.size.height / px(1.);
         let reduce_motion = cx.reduce_motion();
         let panel = self.active_panel;
         let people_panel_width = if panel == MeetingPanel::People {
@@ -2503,9 +2721,72 @@ impl Render for MeetingLive {
         } else {
             0.
         };
-        let stage_width = (window_width - people_panel_width).max(0.);
-        let content_height =
-            (window.bounds().size.height / px(1.) - titlebar_height - toolbar_height).max(0.);
+        let live_layout = meeting_live_layout(
+            window_width,
+            window_height,
+            titlebar_height,
+            toolbar_height,
+            people_panel_width,
+        );
+        let stage_width = live_layout.stage.width;
+        let content_height = live_layout.content.height;
+        #[cfg(feature = "dev-profiling")]
+        if crate::dev_profiling::profiling_requested() {
+            let diagnostic = [
+                window_bounds.origin.x / px(1.),
+                window_bounds.origin.y / px(1.),
+                window_bounds.size.width / px(1.),
+                window_bounds.size.height / px(1.),
+                content_bounds.origin.x / px(1.),
+                content_bounds.origin.y / px(1.),
+                content_bounds.size.width / px(1.),
+                content_bounds.size.height / px(1.),
+                live_layout.toolbar.y,
+                live_layout.toolbar.height,
+                live_layout.stage.y,
+                live_layout.stage.height,
+                live_layout.stage.width,
+                live_layout.people_panel.width,
+            ]
+            .map(f32::to_bits);
+            if self.last_layout_diagnostic != Some(diagnostic) {
+                tracing::info!(
+                    target: "superior_teams::meeting_layout",
+                    window_x = window_bounds.origin.x / px(1.),
+                    window_y = window_bounds.origin.y / px(1.),
+                    window_width = window_bounds.size.width / px(1.),
+                    window_height = window_bounds.size.height / px(1.),
+                    content_x = content_bounds.origin.x / px(1.),
+                    content_y = content_bounds.origin.y / px(1.),
+                    content_width = content_bounds.size.width / px(1.),
+                    content_height = content_bounds.size.height / px(1.),
+                    scale_factor,
+                    titlebar_height,
+                    titlebar_x = live_layout.titlebar.x,
+                    titlebar_y = live_layout.titlebar.y,
+                    titlebar_width = live_layout.titlebar.width,
+                    titlebar_resolved_height = live_layout.titlebar.height,
+                    toolbar_x = live_layout.toolbar.x,
+                    toolbar_y = live_layout.toolbar.y,
+                    toolbar_width = live_layout.toolbar.width,
+                    toolbar_height = live_layout.toolbar.height,
+                    content_layout_x = live_layout.content.x,
+                    content_layout_y = live_layout.content.y,
+                    content_layout_width = live_layout.content.width,
+                    content_layout_height = live_layout.content.height,
+                    stage_x = live_layout.stage.x,
+                    stage_y = live_layout.stage.y,
+                    stage_width = live_layout.stage.width,
+                    stage_height = live_layout.stage.height,
+                    people_panel_x = live_layout.people_panel.x,
+                    people_panel_y = live_layout.people_panel.y,
+                    people_panel_width = live_layout.people_panel.width,
+                    people_panel_height = live_layout.people_panel.height,
+                    "resolved live meeting layout in logical pixels"
+                );
+                self.last_layout_diagnostic = Some(diagnostic);
+            }
+        }
         let elapsed_clock = self
             .elapsed_clock
             .as_ref()
@@ -2635,6 +2916,9 @@ impl Render for MeetingLive {
                             }),
                         ))
                     })
+                    .when(cfg!(feature = "dev-profiling"), |bar| {
+                        bar.child(self.layout_probe("TitleBar"))
+                    })
                     .into_any_element()
             } else {
                 div().size_0().into_any_element()
@@ -2644,6 +2928,7 @@ impl Render for MeetingLive {
                     .id("meeting-live-toolbar")
                     .w_full()
                     .h(px(toolbar_height))
+                    .min_h(px(toolbar_height))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -2889,10 +3174,14 @@ impl Render for MeetingLive {
                                     )
                                     .child(self.leave_chevron(toolbar_control_height, cx)),
                             ),
-                    ),
+                    )
+                    .when(cfg!(feature = "dev-profiling"), |toolbar| {
+                        toolbar.child(self.layout_probe("MeetingToolbar"))
+                    }),
             )
             .child(
                 div()
+                    .id("meeting-live-content")
                     .relative()
                     .flex_grow(1.)
                     .min_h(px(0.))
@@ -2901,11 +3190,12 @@ impl Render for MeetingLive {
                     .bg(rgb(t.meeting_content_background()))
                     .child(
                         div()
+                            .id("meeting-live-video-stage")
                             .relative()
                             .flex_grow(1.)
                             .min_w(px(0.))
                             .min_h(px(0.))
-                            .h_full()
+                            .overflow_hidden()
                             .flex()
                             .bg(rgb(t.meeting_content_background()))
                             .child(meeting_stage)
@@ -2916,7 +3206,10 @@ impl Render for MeetingLive {
                                 } else {
                                     self.panel_view(panel, cx)
                                 },
-                            ),
+                            )
+                            .when(cfg!(feature = "dev-profiling"), |stage| {
+                                stage.child(self.layout_probe("VideoStage"))
+                            }),
                     )
                     .when(panel == MeetingPanel::People, |row| {
                         row.child(self.participants_panel_view(window, people_panel_width, cx))
@@ -2931,6 +3224,9 @@ impl Render for MeetingLive {
                         self.lobby_notification(&person, window_width, cx)
                     } else {
                         div().into_any_element()
+                    })
+                    .when(cfg!(feature = "dev-profiling"), |content| {
+                        content.child(self.layout_probe("MeetingContent"))
                     }),
             )
             .child(if self.call_issue.is_empty() {
@@ -2998,6 +3294,9 @@ impl Render for MeetingLive {
             } else {
                 div().into_any_element()
             })
+            .when(cfg!(feature = "dev-profiling"), |root| {
+                root.child(self.layout_probe("MeetingWindowContent"))
+            })
             .with_animation(
                 ("meeting-live-enter", self.live_entry_generation),
                 Animation::new(Duration::from_millis(180))
@@ -3009,6 +3308,56 @@ impl Render for MeetingLive {
 }
 
 impl MeetingLive {
+    fn layout_probe(&self, name: &'static str) -> AnyElement {
+        #[cfg(feature = "dev-profiling")]
+        {
+            if !crate::dev_profiling::profiling_requested() {
+                return div().size_0().into_any_element();
+            }
+            let observed_bounds = self.layout_probe_bounds.clone();
+            let probe = gpui::canvas(
+                move |bounds, _, _| {
+                    if !crate::dev_profiling::profiling_requested() {
+                        return;
+                    }
+                    let rect = [
+                        bounds.origin.x / px(1.),
+                        bounds.origin.y / px(1.),
+                        bounds.size.width / px(1.),
+                        bounds.size.height / px(1.),
+                    ]
+                    .map(f32::to_bits);
+                    let changed = {
+                        let mut observed = observed_bounds.borrow_mut();
+                        observed.insert(name, rect) != Some(rect)
+                    };
+                    if changed {
+                        tracing::info!(
+                            target: "superior_teams::meeting_layout",
+                            element = name,
+                            x = f32::from_bits(rect[0]),
+                            y = f32::from_bits(rect[1]),
+                            width = f32::from_bits(rect[2]),
+                            height = f32::from_bits(rect[3]),
+                            "measured meeting element bounds in logical pixels"
+                        );
+                    }
+                },
+                |_, _, _, _| {},
+            );
+            return div()
+                .absolute()
+                .inset_0()
+                .child(probe.size_full())
+                .into_any_element();
+        }
+        #[cfg(not(feature = "dev-profiling"))]
+        {
+            let _ = name;
+            div().size_0().into_any_element()
+        }
+    }
+
     pub(crate) fn modal_stack_ids(&self) -> Vec<crate::ui::shared::ModalId> {
         use crate::ui::shared::ModalId;
 
@@ -5227,6 +5576,7 @@ impl MeetingLive {
         let t = self.theme;
         let is_remote_stage = presentation == ParticipantTilePresentation::RemoteStage;
         let is_self_view = presentation == ParticipantTilePresentation::SelfView;
+        let is_self_participant = self.is_current_user(participant);
         let _is_picture_in_picture = matches!(
             presentation,
             ParticipantTilePresentation::SelfView | ParticipantTilePresentation::PictureInPicture
@@ -5244,7 +5594,7 @@ impl MeetingLive {
             .min(tile_width * 0.5)
             .min(184.0)
             .max(0.0);
-        let video_frame = (!(self.incoming_video_disabled && !self.is_current_user(participant))
+        let video_frame = (!(self.incoming_video_disabled && !is_self_participant)
             && participant.video == ParticipantVideoPresentationState::Receiving)
             .then(|| self.participant_video_frames.get(&participant.id).cloned())
             .flatten();
@@ -5264,7 +5614,7 @@ impl MeetingLive {
         let pinned_for_me = self.pinned_participant_id.as_deref() == Some(participant.id.as_str());
         let hand_raised = participant.hand_rank.is_some()
             || (self.hand_raised && (participant.is_self || self.is_current_user(participant)));
-        let participant_photo = if self.is_current_user(participant) {
+        let participant_photo = if is_self_participant {
             self.authenticated_user_image.clone()
         } else {
             participant
@@ -5561,6 +5911,10 @@ impl MeetingLive {
                                 },
                             )
                     }),
+            )
+            .when(
+                is_self_participant && cfg!(feature = "dev-profiling"),
+                |tile| tile.child(self.layout_probe("SelfView")),
             )
     }
 

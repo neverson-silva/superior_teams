@@ -32,6 +32,55 @@ fn meeting_roster_avatar_ids(roster: &serde_json::Value, current_user_id: &str) 
     ids
 }
 
+fn trace_camera_preview_failure(generation: u64, stage: &'static str, detail: &str) {
+    let normalized = detail.to_ascii_lowercase();
+    let error_class = if normalized.contains("permission")
+        || normalized.contains("authorization")
+        || normalized.contains("denied")
+        || normalized.contains("restricted")
+    {
+        "permission_denied"
+    } else if normalized.contains("busy")
+        || normalized.contains("in use")
+        || normalized.contains("occupied")
+        || normalized.contains("sharing violation")
+        || normalized.contains("0x800700aa")
+        || normalized.contains("0x80070020")
+    {
+        "device_busy"
+    } else if normalized.contains("not found")
+        || normalized.contains("unavailable")
+        || normalized.contains("no camera")
+        || normalized.contains("disconnected")
+    {
+        "device_unavailable"
+    } else if normalized.contains("timeout") || normalized.contains("timed out") {
+        "timeout"
+    } else {
+        "capture_failed"
+    };
+
+    tracing::warn!(
+        target: "superior_teams::camera_preview",
+        generation,
+        stage,
+        os = std::env::consts::OS,
+        error_class,
+        error = %detail,
+        "camera preview failed"
+    );
+    crate::startup_trace::meeting_event(
+        "meeting_camera_preview_error",
+        generation,
+        "prejoin-camera",
+        &format!(
+            "stage={stage} os={} error_class={error_class} detail_hash={}",
+            std::env::consts::OS,
+            crate::startup_trace::short_hash(detail)
+        ),
+    );
+}
+
 #[cfg(test)]
 mod meeting_roster_avatar_tests {
     use super::meeting_roster_avatar_ids;
@@ -2204,6 +2253,11 @@ pub(super) fn start_meeting_camera_preview(
     this.as_mut().set_meeting_camera_preview_image(None);
     let ui_dispatcher = this.ui_dispatcher();
     let Some(runtime) = TOKIO_HANDLE.get().cloned() else {
+        trace_camera_preview_failure(
+            expected,
+            "runtime",
+            "camera preview async runtime is unavailable",
+        );
         this.as_mut()
             .set_meeting_camera_preview_state(String::from("error"));
         this.as_mut().set_meeting_camera_preview_issue(String::from(
@@ -2232,6 +2286,7 @@ pub(super) fn start_meeting_camera_preview(
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(issue) => {
+                    trace_camera_preview_failure(expected, "permission", &issue);
                     let _ = frame_sender.blocking_send(CameraPreviewUpdate {
                         image: None,
                         state: String::from("error"),
@@ -2251,6 +2306,7 @@ pub(super) fn start_meeting_camera_preview(
                 ) {
                     Ok(capture) => capture,
                     Err(error) => {
+                        trace_camera_preview_failure(expected, "capture_open", &error);
                         let _ = frame_sender.blocking_send(CameraPreviewUpdate {
                             image: None,
                             state: String::from("error"),
@@ -2302,12 +2358,21 @@ pub(super) fn start_meeting_camera_preview(
                                 issue: String::new(),
                                 finished: false,
                             },
-                            None => CameraPreviewUpdate {
-                                image: None,
-                                state: String::from("error"),
-                                issue: String::from("A câmera retornou um quadro inválido."),
-                                finished: true,
-                            },
+                            None => {
+                                let issue =
+                                    String::from("camera returned an invalid preview frame");
+                                trace_camera_preview_failure(
+                                    expected,
+                                    "preview_frame_validation",
+                                    &issue,
+                                );
+                                CameraPreviewUpdate {
+                                    image: None,
+                                    state: String::from("error"),
+                                    issue,
+                                    finished: true,
+                                }
+                            }
                         };
                         if update.finished {
                             let _ = frame_sender.blocking_send(update);
@@ -2352,6 +2417,7 @@ pub(super) fn start_meeting_camera_preview(
                         continue;
                     }
                     Err(error) => {
+                        trace_camera_preview_failure(expected, "capture_frame", &error);
                         let _ = frame_sender.blocking_send(CameraPreviewUpdate {
                             image: None,
                             state: String::from("error"),

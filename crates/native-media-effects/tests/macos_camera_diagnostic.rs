@@ -246,6 +246,7 @@ fn macos_saved_frame_mask_refinement_trial() {
         .to_luma8();
     let (mask_width, mask_height) = gray.dimensions();
     let mask = SegmentationMask {
+        is_alpha_matte: false,
         width: mask_width,
         height: mask_height,
         timestamp_ns: 1,

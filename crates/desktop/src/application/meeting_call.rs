@@ -80,11 +80,22 @@ const END_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_VIDEO_DECODER_QUEUE_DEPTH: usize = 8;
 const MAX_SCREEN_DECODERS: usize = 4;
 const MAX_CAMERA_DECODERS: usize = 8;
+#[cfg(target_os = "linux")]
+const REMOTE_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(not(target_os = "linux"))]
 const REMOTE_VIDEO_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 // The RTC jitter buffer already contributes 150 ms. Give the local event and
 // decoder handoffs one frame-burst window, then recover from IDR instead of
 // rendering reference-dependent video outside the interactive deadline.
+#[cfg(target_os = "linux")]
+const REMOTE_VIDEO_APP_DEADLINE: Duration = Duration::from_millis(600);
+#[cfg(not(target_os = "linux"))]
 const REMOTE_VIDEO_APP_DEADLINE: Duration = Duration::from_millis(150);
+// On Linux, software H.264 encode (especially with video effects enabled) can
+// exceed 150 ms per frame; keep the tighter deadline on other platforms.
+#[cfg(target_os = "linux")]
+const OUTBOUND_CAMERA_DEADLINE: Duration = Duration::from_millis(1_500);
+#[cfg(not(target_os = "linux"))]
 const OUTBOUND_CAMERA_DEADLINE: Duration = Duration::from_millis(150);
 const PARTICIPANT_PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
 const NETWORK_QUALITY_POLL_INTERVAL: Duration = Duration::from_secs(2);

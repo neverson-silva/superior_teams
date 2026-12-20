@@ -1,7 +1,5 @@
 use super::*;
-use crate::ui::windowing::notification_placement::{
-    NotificationHorizontal, NotificationPosition, NotificationVertical,
-};
+use crate::ui::windowing::notification_policy::NotificationPosition;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -229,21 +227,11 @@ impl Render for MeetingToastView {
                 Animation::new(Duration::from_millis(280))
                     .with_easing(|progress| 1. - (1. - progress).powi(3)),
                 move |element, progress| {
-                    let distance = 18. * (1. - progress);
-                    let offset = match direction.horizontal {
-                        NotificationHorizontal::Right => distance,
-                        NotificationHorizontal::Left => -distance,
-                        NotificationHorizontal::Center => 0.,
-                    };
-                    let vertical_offset = match direction.vertical {
-                        NotificationVertical::Top => distance,
-                        NotificationVertical::Bottom => -distance,
-                    };
-                    if direction.horizontal == NotificationHorizontal::Center {
-                        element.top(px(vertical_offset)).opacity(progress)
-                    } else {
-                        element.left(px(offset)).opacity(progress)
-                    }
+                    let (offset_x, offset_y) = direction.entry_offset(18. * (1. - progress));
+                    element
+                        .left(px(offset_x))
+                        .top(px(offset_y))
+                        .opacity(progress)
                 },
             );
 

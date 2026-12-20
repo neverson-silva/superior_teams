@@ -98,6 +98,24 @@ fn accepts_bgra_cpu_frame_with_explicit_stride_and_colorimetry() {
 }
 
 #[test]
+fn converted_cpu_frame_preserves_capture_transform_across_clones() {
+    let transform = FrameTransform {
+        rotation: FrameRotation::Degrees90,
+        mirrored: true,
+    };
+    let frame = VideoFrame::from_cpu_with_transform(
+        metadata(bgra_format(2, 2)),
+        Arc::from([0_u8; 16]),
+        Some(transform),
+    )
+    .unwrap();
+    let clone = frame.clone();
+    drop(frame);
+    assert_eq!(clone.frame_transform(), Some(transform));
+    assert_eq!(clone.cpu_bytes().unwrap().len(), 16);
+}
+
+#[test]
 fn native_frame_clones_retain_and_release_individual_leases() {
     let retained = Arc::new(AtomicUsize::new(0));
     let released = Arc::new(AtomicUsize::new(0));

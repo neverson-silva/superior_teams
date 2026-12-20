@@ -177,7 +177,9 @@ fn window_button(
         .justify_center()
         .when(!cfg!(target_os = "linux"), |button| button.rounded_sm())
         .cursor_pointer()
-        .hover(move |style| style.bg(rgb(theme.color_rgb("meetingPrejoinControlHover"))))
+        .when(!cfg!(target_os = "linux"), |button| {
+            button.hover(move |style| style.bg(rgb(theme.color_rgb("meetingPrejoinControlHover"))))
+        })
         .tooltip(move |_, cx| cx.new(|_| StyledToolTip::new(theme, label.clone())).into())
         .child(icon)
 }

@@ -2760,9 +2760,9 @@ impl SettingsPageView {
             DeviceSettingToggle::NoiseSuppression => {
                 self.device_settings.noise_suppression = !self.device_settings.noise_suppression
             }
-            DeviceSettingToggle::Mirror => {
-                self.device_settings.mirror_local_video = !self.device_settings.mirror_local_video
-            }
+            DeviceSettingToggle::Mirror => self
+                .device_settings
+                .set_mirror_local_video(!self.device_settings.mirror_local_video),
             DeviceSettingToggle::Brightness => {
                 self.device_settings.adjust_brightness = !self.device_settings.adjust_brightness
             }

@@ -4,7 +4,7 @@ pub(crate) mod background_blur;
 #[cfg(target_os = "linux")]
 mod linux_window_frame;
 mod native_window;
-pub(crate) mod notification_placement;
+pub(crate) mod notification_policy;
 mod window_chrome_policy;
 mod window_controls;
 mod window_resize_handles;

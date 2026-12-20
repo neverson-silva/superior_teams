@@ -6,9 +6,7 @@
 //!    RGB-guided edge refinement so the person mask snaps crisply to hair
 //!    strands, glasses, and clothing contours.
 //! 2. **Pass 2A & 2B (`blur_h` + `blur_v`)**: Two-pass separable
-//!    **foreground-aware (halo-free)** Gaussian bokeh blur. Each neighbor sample
-//!    is weighted by `(1 - mask)` so foreground colors NEVER bleed into the
-//!    blurred background.
+//!    Gaussian convolution with foreground exclusion and separate support weights.
 //! 3. **Pass 3 (`composite`)**: Studio foreground/background compositing with
 //!    edge color-spill decontamination, persistent GPU virtual background image
 //!    storage (aspect-fill / cover cropped), soft-focus skin smoothing, color
@@ -69,6 +67,8 @@ struct StudioUniforms {
     crop_x0: f32,
     crop_y0: f32,
     crop_scale: f32,
+    disable_joint_bilateral: u32,
+    _debug_padding: [u32; 3],
 }
 
 const STUDIO_WGSL: &str = r#"
@@ -97,6 +97,10 @@ struct Uniforms {
     crop_x0: f32,
     crop_y0: f32,
     crop_scale: f32,
+    disable_joint_bilateral: u32,
+    _debug_padding0: u32,
+    _debug_padding1: u32,
+    _debug_padding2: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -186,8 +190,12 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let center_m = sample_mask_bilinear(gid.x, gid.y);
+    if (u.disable_joint_bilateral != 0u) {
+        refined_mask[idx] = center_m;
+        return;
+    }
     // Fast path for deep interior foreground or deep exterior background.
-    if (center_m <= 0.004 || center_m >= 0.996) {
+    if (center_m <= 0.05 || center_m >= 0.95) {
         refined_mask[idx] = select(0.0, 1.0, center_m >= 0.5);
         return;
     }
@@ -217,9 +225,10 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let guided = acc / max(wsum, 1e-5);
-    // C1-smooth S-curve removes residual background haze (<0.08) and locks
-    // interior solids (>0.92) without jagged staircase edges.
-    refined_mask[idx] = smoothstep(0.08, 0.92, guided);
+    // Match CPU confidence bounds after joint bilateral filtering.
+    let foreground = smoothstep(0.85, 0.95, center_m);
+    let background_ceiling = smoothstep(0.05, 0.25, center_m);
+    refined_mask[idx] = clamp(smoothstep(0.26, 0.74, guided), foreground, background_ceiling);
 }
 
 // Pass 2A: Horizontal foreground-aware (halo-free) Gaussian bokeh blur.
@@ -241,7 +250,7 @@ fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         let m = refined_mask[nidx];
         // Strict foreground exclusion: exclude pixels above 25% person coverage
         // so skin, dark hair, glasses, and clothing never tint the background.
-        let bg_w = max(1.0 - smoothstep(0.02, 0.25, m), 0.00005);
+        let bg_w = 1.0 - smoothstep(0.02, 0.25, m);
         let g_w = exp(-f32(dx * dx) * inv_2_sigma2);
         let w = g_w * bg_w;
         rgb_acc = rgb_acc + unpack_src(src_pixels[nidx]).rgb * w;
@@ -270,7 +279,7 @@ fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb_acc = rgb_acc + sample.rgb * g_w;
         w_acc = w_acc + sample.w * g_w;
     }
-    blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
+    blur_out[idx] = vec4<f32>(select(unpack_src(src_pixels[idx]).rgb, rgb_acc / max(w_acc, 1e-5), w_acc > 1e-5), 1.0);
 }
 
 // Pass 2C: Wide strided horizontal foreground-aware Gaussian bokeh on `blur_out`.
@@ -293,7 +302,7 @@ fn blur_wide_h(@builtin(global_invocation_id) gid: vec3<u32>) {
         let nx = u32(clamp(i32(gid.x) + k * stride, 0, i32(u.width) - 1));
         let nidx = gid.y * u.width + nx;
         let m = refined_mask[nidx];
-        let bg_w = max(1.0 - smoothstep(0.02, 0.25, m), 0.00005);
+        let bg_w = 1.0 - smoothstep(0.02, 0.25, m);
         let sample = blur_out[nidx];
         let d = f32(k);
         let g_w = exp(-(d * d) * inv_2_sigma2);
@@ -326,7 +335,7 @@ fn blur_wide_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb_acc = rgb_acc + sample.rgb * g_w;
         w_acc = w_acc + sample.w * g_w;
     }
-    blur_out[idx] = vec4<f32>(rgb_acc / max(w_acc, 1e-5), 1.0);
+    blur_out[idx] = vec4<f32>(select(unpack_src(src_pixels[idx]).rgb, rgb_acc / max(w_acc, 1e-5), w_acc > 1e-5), 1.0);
 }
 
 fn sample_src_bilinear(fx: f32, fy: f32) -> vec4<f32> {
@@ -542,6 +551,7 @@ struct GpuState {
 pub struct WgpuVideoCompositor {
     gpu: Option<GpuState>,
     cpu_fallback: CpuVideoCompositor,
+    allow_device_fallback: bool,
     active_backend: HardwareBackend,
     gpu_dispatches: AtomicU64,
     cpu_fallbacks: AtomicU64,
@@ -550,14 +560,33 @@ pub struct WgpuVideoCompositor {
 
 impl WgpuVideoCompositor {
     pub fn new() -> Self {
-        let instance = wgpu::Instance::default();
-        if let Some(adapter) = request_adapter_blocking(&instance) {
+        Self::with_device_fallback(true)
+    }
+
+    pub(crate) fn with_device_fallback(allow_device_fallback: bool) -> Self {
+        Self::with_adapter_selector(allow_device_fallback, WgpuAdapterSelector::Auto)
+    }
+
+    /// Creates a compositor bound to the requested adapter selector so
+    /// per-operation resolvers and benchmarks can target discrete or
+    /// integrated GPUs independently.
+    pub fn with_adapter_selector(
+        allow_device_fallback: bool,
+        selector: WgpuAdapterSelector,
+    ) -> Self {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(target_os = "linux")]
+        {
+            descriptor.backends = wgpu::Backends::VULKAN;
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        if let Some(adapter) = request_adapter_with_selector(&instance, selector) {
             let info = adapter.get_info();
             let is_hw = matches!(
                 info.device_type,
                 wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
             );
-            if let Ok((device, queue)) = request_device_blocking(&adapter) {
+            if is_hw && let Ok((device, queue)) = request_device_blocking(&adapter) {
                 let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("native-media-effects-studio"),
                     source: wgpu::ShaderSource::Wgsl(STUDIO_WGSL.into()),
@@ -622,6 +651,7 @@ impl WgpuVideoCompositor {
                         is_hardware_gpu: is_hw,
                     }),
                     cpu_fallback: CpuVideoCompositor::new(),
+                    allow_device_fallback,
                     active_backend,
                     gpu_dispatches: AtomicU64::new(0),
                     cpu_fallbacks: AtomicU64::new(0),
@@ -632,11 +662,37 @@ impl WgpuVideoCompositor {
         Self {
             gpu: None,
             cpu_fallback: CpuVideoCompositor::new(),
+            allow_device_fallback,
             active_backend: HardwareBackend::CpuSimd,
             gpu_dispatches: AtomicU64::new(0),
             cpu_fallbacks: AtomicU64::new(0),
             smooth_crop: None,
         }
+    }
+
+    /// Read the last RGBA blur submission, only from an explicit offline replay.
+    #[cfg(debug_assertions)]
+    pub fn inspect_blur(&self, dir: &std::path::Path, original: &[u8]) -> Result<(), String> {
+        let gpu = self.gpu.as_ref().ok_or("no GPU")?;
+        let b = gpu.buffers.as_ref().ok_or("no GPU submission")?;
+        let read = |src| super::inspection::read_floats(&gpu.device, &gpu.queue, src);
+        super::inspection::capture(
+            dir,
+            original,
+            &read(&b._refined_mask_buf)?,
+            &read(&b._blur_out_buf)?,
+            b.width,
+            b.height,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn adapter_name(&self) -> Option<&str> {
+        self.gpu.as_ref().map(|gpu| gpu.adapter_name.as_str())
+    }
+
+    pub fn is_hardware_gpu(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|gpu| gpu.is_hardware_gpu)
     }
 
     pub fn diagnostics(&self) -> GpuExecutionDiagnostics {
@@ -677,7 +733,70 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         mask: Option<&SegmentationMask>,
         config: &VideoEffectsConfig,
     ) -> Result<VideoFrame, EffectsError> {
+        if !self.allow_device_fallback || self.gpu.is_none() {
+            return self.compose_inner(frame, mask, config);
+        }
+        match self.compose_inner(frame.clone(), mask, config) {
+            Err(error @ (EffectsError::DeviceLost(_) | EffectsError::ResourceExhausted(_))) => {
+                tracing::warn!(%error,"GPU composition failed, retrying current frame on CPU");
+                if matches!(error, EffectsError::DeviceLost(_)) {
+                    self.gpu = None;
+                }
+                self.active_backend = self.cpu_fallback.backend();
+                self.cpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.cpu_fallback.compose(frame, mask, config)
+            }
+            result => result,
+        }
+    }
+
+    fn reset(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.buffers = None;
+        }
+        self.smooth_crop = None;
+        self.cpu_fallback.reset();
+    }
+}
+
+impl WgpuVideoCompositor {
+    fn compose_inner(
+        &mut self,
+        frame: VideoFrame,
+        mask: Option<&SegmentationMask>,
+        config: &VideoEffectsConfig,
+    ) -> Result<VideoFrame, EffectsError> {
         let fmt = &frame.metadata().format;
+        if let Some(m) = mask {
+            m.validate()?;
+        }
+        if self.gpu.is_some()
+            && matches!(
+                fmt.pixel_format,
+                PixelFormat::Nv12 | PixelFormat::Yuyv | PixelFormat::Gray8
+            )
+            && let Some(bytes) = frame.cpu_bytes()
+        {
+            // Keep the negotiated wire format. Only color conversion happens on the CPU.
+            let mut meta = frame.metadata().clone();
+            let mut rgba = vec![0; fmt.width as usize * fmt.height as usize * 4];
+            super::cpu_compositor::unpack_to_rgba(bytes, fmt, &mut rgba)?;
+            meta.format.pixel_format = PixelFormat::Rgba8;
+            meta.format.planes = vec![VideoPlaneLayout {
+                offset: Some(0),
+                row_stride: fmt.width as usize * 4,
+                rows: fmt.height as usize,
+            }];
+            let packed = VideoFrame::from_cpu(meta, rgba.into())
+                .map_err(|e| EffectsError::UnsupportedFormat(e.to_string()))?;
+            let composed = self.compose_inner(packed, mask, config)?;
+            let (format, bytes) =
+                super::cpu_compositor::pack_from_rgba(composed.cpu_bytes().unwrap(), fmt)?;
+            let mut meta = frame.metadata().clone();
+            meta.format = format;
+            return VideoFrame::from_cpu(meta, bytes.into())
+                .map_err(|e| EffectsError::UnsupportedFormat(e.to_string()));
+        }
         let can_run_on_gpu = self.gpu.is_some()
             && matches!(fmt.pixel_format, PixelFormat::Rgba8 | PixelFormat::Bgra8)
             && frame.cpu_bytes().is_some();
@@ -693,6 +812,11 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         let h = meta.format.height;
         let pixel_count = (w as usize) * (h as usize);
         let pixel_bytes = pixel_count * 4;
+        if pixel_count * 16 > gpu.device.limits().max_storage_buffer_binding_size as usize {
+            return Err(EffectsError::ResourceExhausted(
+                "blur scratch exceeds storage binding limit".into(),
+            ));
+        }
         let required_mask_bytes = mask
             .map(|m| ((m.width as usize) * (m.height as usize)).div_ceil(4) * 4)
             .unwrap_or(4)
@@ -724,19 +848,34 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             let refined_mask_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("studio-refined-mask"),
                 size: (pixel_count * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE
+                    | if cfg!(debug_assertions) {
+                        wgpu::BufferUsages::COPY_SRC
+                    } else {
+                        wgpu::BufferUsages::empty()
+                    },
                 mapped_at_creation: false,
             });
             let blur_tmp_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("studio-blur-tmp"),
                 size: (pixel_count * 16) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE
+                    | if cfg!(debug_assertions) {
+                        wgpu::BufferUsages::COPY_SRC
+                    } else {
+                        wgpu::BufferUsages::empty()
+                    },
                 mapped_at_creation: false,
             });
             let blur_out_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("studio-blur-out"),
                 size: (pixel_count * 16) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE
+                    | if cfg!(debug_assertions) {
+                        wgpu::BufferUsages::COPY_SRC
+                    } else {
+                        wgpu::BufferUsages::empty()
+                    },
                 mapped_at_creation: false,
             });
             let bg_image_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1012,49 +1151,78 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             crop_x0,
             crop_y0,
             crop_scale,
+            disable_joint_bilateral: u32::from(
+                mask.is_some_and(|mask| mask.is_alpha_matte) || crate::blur_disable_joint_bilateral(),
+            ),
+            _debug_padding: [0; 3],
         };
         gpu.queue
             .write_buffer(&bufs.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let wg_x = w.div_ceil(8);
         let wg_y = h.div_ceil(8);
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("studio-encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("studio-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_bind_group(0, &bufs.bind_group, &[]);
-
-            // Pass 1: Joint Bilateral RGB-guided mask refinement
-            pass.set_pipeline(&gpu.refine_pipeline);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
-
-            // Pass 2A & 2B: Foreground-aware separable Gaussian blur (halo-free)
-            if run_blur_passes {
-                pass.set_pipeline(&gpu.blur_h_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-
-                pass.set_pipeline(&gpu.blur_v_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let stages: [(&str, &[&wgpu::ComputePipeline]); 3] = [
+            ("refine", &[&gpu.refine_pipeline]),
+            (
+                "blur",
+                if run_wide_blur {
+                    &[
+                        &gpu.blur_h_pipeline,
+                        &gpu.blur_v_pipeline,
+                        &gpu.blur_wide_h_pipeline,
+                        &gpu.blur_wide_v_pipeline,
+                    ]
+                } else if run_blur_passes {
+                    &[&gpu.blur_h_pipeline, &gpu.blur_v_pipeline]
+                } else {
+                    &[]
+                },
+            ),
+            ("blend", &[&gpu.composite_pipeline]),
+        ];
+        for (label, pipelines) in stages {
+            if pipelines.is_empty() {
+                continue;
             }
-
-            // Pass 2C & 2D: Wide strided Gaussian bokeh cascade (Teams-grade strong blur)
-            if run_wide_blur {
-                pass.set_pipeline(&gpu.blur_wide_h_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-
-                pass.set_pipeline(&gpu.blur_wide_v_pipeline);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            #[cfg(debug_assertions)]
+            let start = std::time::Instant::now();
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label),
+                    timestamp_writes: None,
+                });
+                pass.set_bind_group(0, &bufs.bind_group, &[]);
+                for pipeline in pipelines {
+                    pass.set_pipeline(pipeline);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
-
-            // Pass 3: Studio composite + spill decontamination + soft focus + color grading
-            pass.set_pipeline(&gpu.composite_pipeline);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            // Only diagnostic runs synchronize between passes. Report wall time including submission.
+            #[cfg(debug_assertions)]
+            if crate::blur_trace() {
+                gpu.queue.submit([encoder.finish()]);
+                gpu.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
+                eprintln!("blur gpu {label}_us={}", start.elapsed().as_micros());
+                encoder = gpu.device.create_command_encoder(&Default::default());
+            }
+        }
+        #[cfg(debug_assertions)]
+        if crate::blur_trace() {
+            eprintln!(
+                "blur compositor_gpu={} api={} upload_bytes={} readback_bytes={pixel_bytes}",
+                gpu.adapter_name,
+                gpu.backend_api,
+                pixel_bytes
+                    + if has_mask != 0 {
+                        required_mask_bytes
+                    } else {
+                        0
+                    }
+                    + std::mem::size_of::<StudioUniforms>()
+            );
         }
         encoder.copy_buffer_to_buffer(&bufs.dst_buf, 0, &bufs.staging_buf, 0, pixel_bytes as u64);
         gpu.queue.submit(std::iter::once(encoder.finish()));
@@ -1064,7 +1232,9 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
         rx.recv()
             .map_err(|_| EffectsError::DeviceLost("GPU staging map channel closed".to_owned()))?
             .map_err(|e| EffectsError::DeviceLost(format!("GPU staging map failed: {e}")))?;
@@ -1074,6 +1244,11 @@ impl VideoCompositorPort for WgpuVideoCompositor {
             .map_err(|e| EffectsError::DeviceLost(format!("GPU mapped range error: {e}")))?
             .to_vec();
         bufs.staging_buf.unmap();
+        self.active_backend = if gpu.backend_api == "Metal" {
+            HardwareBackend::Metal
+        } else {
+            HardwareBackend::Wgpu
+        };
         self.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
 
         let out_format = VideoFormat {
@@ -1096,14 +1271,6 @@ impl VideoCompositorPort for WgpuVideoCompositor {
         };
         VideoFrame::from_cpu(out_meta, Arc::<[u8]>::from(out_bytes))
             .map_err(|e| EffectsError::BackendInitializationFailed(e.to_string()))
-    }
-
-    fn reset(&mut self) {
-        if let Some(gpu) = &mut self.gpu {
-            gpu.buffers = None;
-        }
-        self.smooth_crop = None;
-        self.cpu_fallback.reset();
     }
 }
 
@@ -1132,7 +1299,54 @@ fn quick_bytes_hash(data: &[u8]) -> u64 {
     h ^ (data.len() as u64)
 }
 
-fn request_adapter_blocking(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+/// Explicit GPU adapter selector for per-operation placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WgpuAdapterSelector {
+    Auto,
+    DeviceType(wgpu::DeviceType),
+    VendorDevice { vendor_id: u32, device_id: u32 },
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(super) fn request_adapter_blocking(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
+    request_adapter_with_selector(instance, WgpuAdapterSelector::Auto)
+}
+
+pub(super) fn request_adapter_with_selector(
+    instance: &wgpu::Instance,
+    selector: WgpuAdapterSelector,
+) -> Option<wgpu::Adapter> {
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    if !adapters.is_empty() {
+        let priority = |device_type: wgpu::DeviceType| match device_type {
+            wgpu::DeviceType::DiscreteGpu => 0_u8,
+            wgpu::DeviceType::IntegratedGpu => 1_u8,
+            wgpu::DeviceType::Other => 2_u8,
+            wgpu::DeviceType::VirtualGpu => 3_u8,
+            wgpu::DeviceType::Cpu => 4_u8,
+        };
+        let picked = match selector {
+            WgpuAdapterSelector::Auto => adapters
+                .into_iter()
+                .min_by_key(|adapter| priority(adapter.get_info().device_type)),
+            WgpuAdapterSelector::DeviceType(target) => adapters
+                .into_iter()
+                .find(|adapter| adapter.get_info().device_type == target),
+            WgpuAdapterSelector::VendorDevice {
+                vendor_id,
+                device_id,
+            } => adapters.into_iter().find(|adapter| {
+                let info = adapter.get_info();
+                info.vendor == vendor_id && info.device == device_id
+            }),
+        };
+        if picked.is_some() {
+            return picked;
+        }
+    }
+    if selector != WgpuAdapterSelector::Auto {
+        return None;
+    }
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -1140,7 +1354,7 @@ fn request_adapter_blocking(instance: &wgpu::Instance) -> Option<wgpu::Adapter> 
     .ok()
 }
 
-fn request_device_blocking(
+pub(super) fn request_device_blocking(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))

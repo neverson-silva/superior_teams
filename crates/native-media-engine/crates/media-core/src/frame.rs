@@ -344,6 +344,7 @@ impl fmt::Debug for FrameStorage {
 pub struct VideoFrame {
     metadata: VideoFrameMetadata,
     storage: FrameStorage,
+    transform: Option<FrameTransform>,
 }
 
 impl Clone for VideoFrame {
@@ -354,6 +355,7 @@ impl Clone for VideoFrame {
         Self {
             metadata: self.metadata.clone(),
             storage: self.storage.clone(),
+            transform: self.transform,
         }
     }
 }
@@ -371,10 +373,21 @@ impl VideoFrame {
         metadata: VideoFrameMetadata,
         bytes: Arc<[u8]>,
     ) -> Result<Self, VideoFrameError> {
+        Self::from_cpu_with_transform(metadata, bytes, None)
+    }
+
+    /// Preserve capture orientation when normalizing a native frame into CPU
+    /// storage. The transform describes the pixels; it does not rotate them.
+    pub fn from_cpu_with_transform(
+        metadata: VideoFrameMetadata,
+        bytes: Arc<[u8]>,
+        transform: Option<FrameTransform>,
+    ) -> Result<Self, VideoFrameError> {
         metadata.format.validate(Some(bytes.len()))?;
         Ok(Self {
             metadata,
             storage: FrameStorage::Cpu(bytes),
+            transform,
         })
     }
 
@@ -387,6 +400,7 @@ impl VideoFrame {
         Ok(Self {
             metadata,
             storage: FrameStorage::Native(resource),
+            transform: None,
         })
     }
 
@@ -408,10 +422,11 @@ impl VideoFrame {
         }
     }
 
-    /// Transform metadata supplied by the native resource that owns this
-    /// frame. CPU frames and adapters without such metadata return `None`.
+    /// Capture transform preserved during CPU conversion or supplied by the
+    /// native resource. Adapters without such metadata return `None`.
     pub fn frame_transform(&self) -> Option<FrameTransform> {
-        self.native_resource()?.frame_transform()
+        self.transform
+            .or_else(|| self.native_resource()?.frame_transform())
     }
 
     pub fn cpu_bytes(&self) -> Option<&[u8]> {

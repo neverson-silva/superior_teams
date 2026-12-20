@@ -131,8 +131,15 @@ impl NativeMediaEffects {
         let fallback_enabled = self.coordinator.fallback_enabled();
         let segmenter =
             bootstrap::build_segmenter_with_policy(&caps, preference, quality, fallback_enabled)?;
+        // A strict inference device (including NPU) need not support composition.
+        // CpuOnly remains an explicit opt-out for the entire pipeline.
+        let composition = if cfg!(target_os = "linux") && preference != ComputePreference::CpuOnly {
+            ComputePreference::Adaptive
+        } else {
+            preference
+        };
         let compositor =
-            bootstrap::build_compositor_with_policy(&caps, preference, fallback_enabled)?;
+            bootstrap::build_compositor_with_policy(&caps, composition, fallback_enabled)?;
         let orchestrator = VideoPipelineOrchestrator::new(
             segmenter,
             compositor,

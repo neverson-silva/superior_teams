@@ -125,8 +125,12 @@ pub(super) fn collect_host_report() -> CapabilityReport {
     let desktop_hint = super::linux_desktop_hint(env::var("XDG_CURRENT_DESKTOP").ok().as_deref());
     let (portal_service, portal_screencast_interface, portal_screencast_backend, compositor_probe) =
         probe_session_bus(&wayland_protocols);
-    let (pipewire_server, pipewire_server_identity, pipewire_nodes, pipewire_stream) =
+    let (pipewire_server, pipewire_server_identity, discovered_pipewire_nodes, pipewire_stream) =
         probe_pipewire();
+    let pipewire_nodes = discovered_pipewire_nodes
+        .iter()
+        .map(|discovered| discovered.node.clone())
+        .collect::<Vec<_>>();
     let audio_nodes_available = pipewire_nodes
         .iter()
         .any(|node| node.media_class == "Audio/Source" || node.media_class == "Audio/Sink");
@@ -881,10 +885,16 @@ fn probe_compositor(dbus: &Proxy<'_>, protocols: &[String]) -> CompositorProbe {
     classify_linux_compositor(mutter_owner, gnome_shell_owner, kwin_owner, protocols)
 }
 
+#[derive(Clone)]
+struct PipeWireNodeDiscovery {
+    node: PipeWireNode,
+    display_name: String,
+}
+
 fn probe_pipewire() -> (
     Probe<()>,
     Probe<PipeWireServerIdentity>,
-    Vec<PipeWireNode>,
+    Vec<PipeWireNodeDiscovery>,
     Probe<()>,
 ) {
     PIPEWIRE_INIT.call_once(pw::init);
@@ -953,14 +963,39 @@ fn probe_pipewire() -> (
                 .to_owned();
             let name = props
                 .and_then(|props| props.get("node.name"))
+                .filter(|value| !value.trim().is_empty())
                 .or_else(|| props.and_then(|props| props.get("node.description")))
                 .unwrap_or("unnamed-node")
                 .to_owned();
-            nodes_for_listener.borrow_mut().push(PipeWireNode {
-                id: global.id,
-                media_class,
-                name,
-                active: false,
+            let display_name = props
+                .and_then(|props| props.get("node.description"))
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    props
+                        .and_then(|props| props.get("node.nick"))
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .or_else(|| {
+                    props
+                        .and_then(|props| props.get("device.description"))
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .or_else(|| {
+                    props
+                        .and_then(|props| props.get("device.nick"))
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or(&name)
+                .trim()
+                .to_owned();
+            nodes_for_listener.borrow_mut().push(PipeWireNodeDiscovery {
+                node: PipeWireNode {
+                    id: global.id,
+                    media_class,
+                    name,
+                    active: false,
+                },
+                display_name,
             });
         })
         .register();
@@ -1043,7 +1078,8 @@ pub fn discover_linux_pipewire_audio_sources() -> Result<Vec<PipeWireNode>, Stri
     match server {
         Probe::Connected(()) => Ok(nodes
             .into_iter()
-            .filter(|node| node.media_class == "Audio/Source")
+            .filter(|discovered| discovered.node.media_class == "Audio/Source")
+            .map(|discovered| discovered.node)
             .collect()),
         Probe::Unavailable(reason) | Probe::Failed(reason) | Probe::Denied(reason) => Err(reason),
         Probe::Cancelled => Err("PipeWire registry probe was cancelled".to_owned()),
@@ -1064,7 +1100,8 @@ pub fn discover_linux_pipewire_audio_endpoints() -> Result<Vec<AudioEndpoint>, S
             let default_sink = default_pipewire_audio_node_name("sink");
             let bluetooth_cards = discover_linux_pipewire_bluetooth_cards().unwrap_or_default();
             let mut endpoints = Vec::new();
-            for node in nodes {
+            for discovered in nodes {
+                let PipeWireNodeDiscovery { node, display_name } = discovered;
                 let direction = match node.media_class.as_str() {
                     "Audio/Source" => AudioDirection::Input,
                     "Audio/Sink" => AudioDirection::Output,
@@ -1096,7 +1133,11 @@ pub fn discover_linux_pipewire_audio_endpoints() -> Result<Vec<AudioEndpoint>, S
                 };
                 endpoints.push(AudioEndpoint {
                     id: node.name.clone(),
-                    name: node.name,
+                    name: if display_name.trim().is_empty() {
+                        node.name
+                    } else {
+                        display_name
+                    },
                     direction,
                     is_default,
                 });
@@ -1273,7 +1314,7 @@ fn default_pipewire_audio_node_name(direction: &str) -> Option<String> {
     if let Ok(output) = run_bounded_command("wpctl", &["inspect", alias])
         && output.status.success()
     {
-        let text = command_output_text(&output);
+        let text = String::from_utf8_lossy(&output.stdout);
         if let Some(name) = text.lines().find_map(|line| {
             let (_, value) = line.split_once("node.name")?;
             let (_, value) = value.split_once('=')?;
@@ -1287,7 +1328,8 @@ fn default_pipewire_audio_node_name(direction: &str) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    command_output_text(&output).lines().find_map(|line| {
+    let listing_text = String::from_utf8_lossy(&output.stdout);
+    listing_text.lines().find_map(|line| {
         let mut columns = line.split_whitespace();
         columns.next()?.parse::<u32>().ok()?;
         let name = columns.next()?;
@@ -1389,7 +1431,7 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
                 ffmpeg_h264::H264HardwareEncoderDevice::VulkanVideo {
                     physical_device_index,
                 } => format!("vulkan-video:device:{physical_device_index}"),
-                ffmpeg_h264::H264HardwareEncoderDevice::Vaapi { render_node } => {
+                ffmpeg_h264::H264HardwareEncoderDevice::Vaapi { render_node, .. } => {
                     format!("vaapi:{}", render_node.display())
                 }
             };
@@ -1579,7 +1621,7 @@ fn add_linux_hardware_codec_capabilities(report: &mut CapabilityReport) {
         ];
         match run_bounded_command("vainfo", &args) {
             Ok(output) if output.status.success() => {
-                let text = command_output_text(&output);
+                let text = String::from_utf8_lossy(&output.stdout);
                 let (encode, decode) = parse_vaapi_h264_profiles(&text);
                 push_vaapi_h264_record(
                     report,

@@ -34,6 +34,8 @@ impl SuperiorTeamsApp {
         });
         #[cfg(not(target_os = "linux"))]
         let application = gpui_platform::application();
+        let application = application
+            .with_http_client(crate::infrastructure::platform::gpui_reaction_asset_http_client());
         application.run(move |cx| {
             #[cfg(target_os = "linux")]
             if let Some(issue) = unsupported_linux_environment {

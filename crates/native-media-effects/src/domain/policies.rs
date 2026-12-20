@@ -2,7 +2,7 @@
 //! adaptive quality control.
 
 use crate::domain::compute::{
-    CapabilityReport, ComputePreference, HardwareBackend, QualityProfile,
+    CapabilityReport, ComputePreference, HardwareBackend, QualityProfile, TargetOs,
 };
 
 /// Effect workload class used to select the optimal hardware backend per effect.
@@ -74,7 +74,27 @@ pub fn select_backend_candidates(
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
         ],
-        #[cfg(not(target_os = "linux"))]
+        (
+            WorkloadKind::VideoAiSegmentation,
+            ComputePreference::Adaptive | ComputePreference::PreferNpu,
+        ) if capabilities.os == TargetOs::Linux => vec![
+            HardwareBackend::OpenVinoNpu,
+            HardwareBackend::Cuda,
+            HardwareBackend::Wgpu,
+            HardwareBackend::CpuSimd,
+            HardwareBackend::CpuScalar,
+        ],
+        (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferGpu)
+            if capabilities.os == TargetOs::Linux =>
+        {
+            vec![
+                HardwareBackend::Cuda,
+                HardwareBackend::Wgpu,
+                HardwareBackend::OpenVinoNpu,
+                HardwareBackend::CpuSimd,
+                HardwareBackend::CpuScalar,
+            ]
+        }
         (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferNpu) => vec![
             HardwareBackend::AppleVision,
             HardwareBackend::AppleNeuralEngine,
@@ -89,7 +109,6 @@ pub fn select_backend_candidates(
             HardwareBackend::AppleVision,
             HardwareBackend::Wgpu,
         ],
-        #[cfg(not(target_os = "linux"))]
         (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferGpu) => vec![
             HardwareBackend::Metal,
             HardwareBackend::Wgpu,
@@ -100,25 +119,8 @@ pub fn select_backend_candidates(
             HardwareBackend::CpuSimd,
             HardwareBackend::CpuScalar,
         ],
-        #[cfg(target_os = "linux")]
-        (
-            WorkloadKind::VideoAiSegmentation,
-            ComputePreference::Adaptive | ComputePreference::PreferNpu,
-        ) => vec![
-            HardwareBackend::OpenVinoNpu,
-            HardwareBackend::Wgpu,
-            HardwareBackend::CpuSimd,
-            HardwareBackend::CpuScalar,
-        ],
-        #[cfg(target_os = "linux")]
-        (WorkloadKind::VideoAiSegmentation, ComputePreference::PreferGpu) => vec![
-            HardwareBackend::Wgpu,
-            HardwareBackend::OpenVinoNpu,
-            HardwareBackend::CpuSimd,
-            HardwareBackend::CpuScalar,
-        ],
         // Non-Linux adaptive selection prefers OS-native segmentation before the
-        // cross-platform CPU model. Linux has its explicit NPU -> WGPU -> CPU order above.
+        // cross-platform CPU model. Linux has its NPU -> CUDA -> WGPU -> CPU order above.
         (WorkloadKind::VideoAiSegmentation, _) => vec![
             HardwareBackend::AppleVision,
             HardwareBackend::AppleNeuralEngine,
@@ -177,8 +179,8 @@ fn is_backend_candidate(
         return true;
     }
 
-    #[cfg(target_os = "linux")]
-    if workload == WorkloadKind::VideoAiSegmentation
+    if capabilities.os == TargetOs::Linux
+        && workload == WorkloadKind::VideoAiSegmentation
         && backend == HardwareBackend::OpenVinoNpu
         && capabilities
             .detected_backends
@@ -190,14 +192,23 @@ fn is_backend_candidate(
         return true;
     }
 
-    #[cfg(target_os = "linux")]
-    if backend == HardwareBackend::Wgpu
+    if capabilities.os == TargetOs::Linux
+        && workload == WorkloadKind::VideoAiSegmentation
+        && backend == HardwareBackend::Cuda
+        && capabilities.detected_backends.contains(&HardwareBackend::Cuda)
+        && capabilities.compiled_features.contains(&"linux-cuda-matting")
+    {
+        return true;
+    }
+
+    if capabilities.os == TargetOs::Linux
+        && backend == HardwareBackend::Wgpu
         && capabilities
             .detected_backends
             .contains(&HardwareBackend::Wgpu)
         && match workload {
             WorkloadKind::VideoAiSegmentation => {
-                capabilities.compiled_features.contains(&"linux-wgpu-onnx")
+                capabilities.compiled_features.contains(&"linux-gpu-onnx")
             }
             WorkloadKind::VideoCompositing => {
                 capabilities.compiled_features.contains(&"linux-vulkan")

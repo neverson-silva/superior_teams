@@ -404,7 +404,27 @@ impl LocalVideoWorker {
                                     ),
                                 );
                             }
-                            Err(_) => reconfigure_cause = Some("rate_control_unsupported"),
+                            Err(_) => {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    // Avoid tearing down and re-probing the Linux encoder on every
+                                    // small Teams max-br adjustment; keep sending smoothly.
+                                    encoder_target_bitrate_bps = next_target_bitrate_bps;
+                                    crate::startup_trace::meeting_event(
+                                        "meeting_media_stage",
+                                        generation,
+                                        "meeting-call",
+                                        &format!(
+                                            "kind={} stage=encoder_rate_control_update outcome=unsupported_kept_encoder bitrate_bps={next_target_bitrate_bps}",
+                                            if kind == LocalVideoKind::Camera { "camera" } else { "screen" },
+                                        ),
+                                    );
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    reconfigure_cause = Some("rate_control_unsupported");
+                                }
+                            }
                         }
                     }
 
@@ -425,6 +445,7 @@ impl LocalVideoWorker {
 
                     if let Some(reconfigure_cause) = reconfigure_cause {
                         let old_format = encoder_format;
+                        let old_dimensions = encoder_dimensions;
                         let old_effects_enabled = encoder_effects_enabled;
                         // AVFoundation can renegotiate a camera's output size
                         // after capture starts. Recreate the encoder around
@@ -478,7 +499,7 @@ impl LocalVideoWorker {
                             generation,
                             "meeting-call",
                             &format!(
-                                "kind={} stage=encoder_reconfigure cause={} old={}x{}:{:?} new={}x{}:{:?} effects_enabled={}->{}",
+                                "kind={} stage=encoder_reconfigure cause={} old={}x{}:{:?} new={}x{}:{:?} old_dim={}x{} new_dim={}x{} effects_enabled={}->{}",
                                 if kind == LocalVideoKind::Camera {
                                     "camera"
                                 } else {
@@ -491,6 +512,10 @@ impl LocalVideoWorker {
                                 next_format.0,
                                 next_format.1,
                                 next_format.2,
+                                old_dimensions.0,
+                                old_dimensions.1,
+                                next_dimensions.0,
+                                next_dimensions.1,
                                 old_effects_enabled,
                                 next_effects_enabled,
                             ),
@@ -512,17 +537,6 @@ impl LocalVideoWorker {
                     encoder_effects_enabled = next_effects_enabled;
                     effects_identity = next_effects_identity;
 
-                    if kind == LocalVideoKind::Camera
-                        && should_publish_participant_preview(
-                            &mut last_camera_preview_at,
-                            StdInstant::now(),
-                        )
-                    {
-                        captured_preview = video_io
-                            .copy_for_preview(&next)
-                            .ok()
-                            .map(|preview| (preview, next.metadata().timestamp_ns / 1_000_000));
-                    }
                     let encode_started = StdInstant::now();
                     #[cfg(feature = "dev-profiling")]
                     if trace_video_latency {
@@ -545,6 +559,32 @@ impl LocalVideoWorker {
                             detail: error.to_string(),
                         });
                         break;
+                    }
+                    if kind == LocalVideoKind::Camera
+                        && should_publish_participant_preview(
+                            &mut last_camera_preview_at,
+                            StdInstant::now(),
+                        )
+                    {
+                        // Linux applies external effects inside encode(). Preview the same
+                        // submission, never the unprocessed input when effects are enabled.
+                        #[cfg(target_os = "linux")]
+                        let processed = encoder.latest_processed_frame();
+                        #[cfg(target_os = "linux")]
+                        let source = if next_effects_enabled {
+                            processed.as_ref().filter(|frame| {
+                                effects_route == LocalVideoEffectsRoute::External
+                                    && frame.metadata().sequence == next.metadata().sequence
+                            })
+                        } else {
+                            Some(&next)
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let source = Some(&next);
+                        captured_preview = source.and_then(|source| video_io
+                            .copy_for_preview(source)
+                            .ok()
+                            .map(|preview| (preview, source.metadata().timestamp_ns / 1_000_000)));
                     }
                     encoded_frames = encoded_frames.saturating_add(1);
                 }

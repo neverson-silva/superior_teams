@@ -8,6 +8,8 @@ mod adapters;
 pub mod linux_model;
 
 pub use adapters::NativePlatformAdapters;
+#[cfg(all(target_os = "linux", feature = "test-fault-injection"))]
+pub use adapters::linux_video_io_test_support;
 #[cfg(target_os = "linux")]
 pub use adapters::{LinuxCameraCaptureRequest, LinuxPipeWireAudioCaptureRequest};
 #[cfg(target_os = "macos")]

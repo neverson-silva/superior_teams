@@ -14,9 +14,7 @@ hot-reload = ["gpui/hot-reload"]
 test-support = ["gpui/test-support"]
 # Explicit debug-only diagnostic build. No profiling dependencies are enabled by default.
 dev-profiling = [
-    "dep:gpui_renderer_wgpu",
     "dep:libc",
-    "gpui_renderer_wgpu/dev-profiling",
     "dep:log",
     "dep:sysinfo",
     "dep:tracing-subscriber",
@@ -72,7 +70,7 @@ sys-locale = "=0.3.2"
 scraper = { version = "0.23", default-features = false }
 ego-tree = "0.10"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "process"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-default-fancy"] }
 unicode-normalization = "0.1"
@@ -83,7 +81,6 @@ webrtc = { version = "=0.21.4", default-features = false, features = ["runtime-t
 superiorteams-media-engine = { path = "../native-media-engine/crates/media-engine" }
 native-media-effects = { path = "../native-media-effects" }
 fluent-ui = { path = "../fluent-ui" }
-gpui_renderer_wgpu = { version = "=0.3.0", optional = true }
 log = { version = "0.4.35", optional = true }
 sysinfo = { version = "=0.40.5", optional = true, default-features = false, features = ["system"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
@@ -105,11 +102,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSEv
 resvg = "=0.49.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "f142683166d072838277c8502e83786d492c00b2" }
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "Foundation_Collections", "UI_Notifications", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Variant", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fastframe-notifications = { git = "https://github.com/crmne/fastframe", rev = "f142683166d072838277c8502e83786d492c00b2" }
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "multithreaded", "wayland", "x11"] }
 keyring = { version = "3.6.3", default-features = false, features = ["linux-native-sync-persistent", "crypto-rust"] }
@@ -118,6 +117,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
 x11rb = { version = "=0.13.2", features = ["shape"] }
+gpui_renderer_wgpu = "=0.3.0"
 
 # Trim DWARF debug info on external dependencies while keeping file:line
 # backtraces in workspace code (also inherited by hot-reload).
@@ -173,6 +173,69 @@ opt-level = 3
 [profile.dev.package.superiorteams-media-platform]
 opt-level = 3
 
+[profile.dev.package.superiorteams-media-core]
+opt-level = 3
+
+[profile.dev.package.superiorteams-media-application]
+opt-level = 3
+
+[profile.dev.package.superiorteams-media-engine]
+opt-level = 3
+
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.ruopus]
+opt-level = 3
+
+[profile.dev.package.sonora]
+opt-level = 3
+
+[profile.dev.package.sonora-aec3]
+opt-level = 3
+
+[profile.dev.package.sonora-agc2]
+opt-level = 3
+
+[profile.dev.package.sonora-common-audio]
+opt-level = 3
+
+[profile.dev.package.sonora-fft]
+opt-level = 3
+
+[profile.dev.package.sonora-ns]
+opt-level = 3
+
+[profile.dev.package.sonora-simd]
+opt-level = 3
+
+[profile.dev.package.ndarray]
+opt-level = 3
+
+[profile.dev.package.webrtc]
+opt-level = 3
+
+[profile.dev.package.rtc-rtp]
+opt-level = 3
+
+[profile.dev.package.rtc-rtcp]
+opt-level = 3
+
+[profile.dev.package.rtc-srtp]
+opt-level = 3
+
+[profile.dev.package.rtc-interceptor]
+opt-level = 3
+
+[profile.dev.package.rtc-shared]
+opt-level = 3
+
+[profile.dev.package.ring]
+opt-level = 3
+
 [profile.dev.package.naga]
 opt-level = 2
 
@@ -200,14 +263,75 @@ strip = "none"
 lto = false
 incremental = false
 
-[patch.crates-io]
-gpui_renderer_wgpu = { path = "gpui_patches/gpui_renderer_wgpu" }
-
-# Opt-in Linux UI iteration profile: optimize this crate's GPUI code while
-# leaving the default dev profile and dependency optimization unchanged.
+# Opt-in Linux UI iteration profile: optimize this crate's GPUI code and
+# real-time media/codec/RTC dependencies while leaving the default dev profile
+# unchanged for other platforms.
 [profile.linux-dev]
 inherits = "dev"
 
 [profile.linux-dev.package.superior-teams-desktop]
 opt-level = 1
+
+[profile.linux-dev.package.openh264]
+opt-level = 3
+
+[profile.linux-dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.linux-dev.package.ruopus]
+opt-level = 3
+
+[profile.linux-dev.package.sonora]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-aec3]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-agc2]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-common-audio]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-fft]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-ns]
+opt-level = 3
+
+[profile.linux-dev.package.sonora-simd]
+opt-level = 3
+
+[profile.linux-dev.package.ndarray]
+opt-level = 3
+
+[profile.linux-dev.package.superiorteams-media-core]
+opt-level = 3
+
+[profile.linux-dev.package.superiorteams-media-application]
+opt-level = 3
+
+[profile.linux-dev.package.superiorteams-media-engine]
+opt-level = 3
+
+[profile.linux-dev.package.webrtc]
+opt-level = 3
+
+[profile.linux-dev.package.rtc-rtp]
+opt-level = 3
+
+[profile.linux-dev.package.rtc-rtcp]
+opt-level = 3
+
+[profile.linux-dev.package.rtc-srtp]
+opt-level = 3
+
+[profile.linux-dev.package.rtc-interceptor]
+opt-level = 3
+
+[profile.linux-dev.package.rtc-shared]
+opt-level = 3
+
+[profile.linux-dev.package.ring]
+opt-level = 3
 

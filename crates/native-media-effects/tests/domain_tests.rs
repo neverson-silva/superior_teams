@@ -214,3 +214,40 @@ fn adaptive_quality_hysteresis_prevents_single_spike_oscillation() {
     }
     assert_eq!(ctrl.observe_frame_us(5_000), Some(QualityProfile::High));
 }
+
+#[test]
+fn linux_selects_npu_gpu_cpu_candidates_independently_of_composition() {
+    let mut caps = CapabilityReport {
+        os: TargetOs::Linux,
+        arch: "x86_64".into(),
+        simd: Default::default(),
+        detected_backends: vec![
+            HardwareBackend::OpenVinoNpu,
+            HardwareBackend::Wgpu,
+            HardwareBackend::CpuSimd,
+        ],
+        eligible_backends: vec![HardwareBackend::CpuSimd],
+        compiled_features: vec!["linux-openvino-npu", "linux-gpu-onnx", "linux-vulkan"],
+        headless: true,
+    };
+    let order = |workload, caps: &CapabilityReport| {
+        select_backend_candidates(workload, ComputePreference::Adaptive, caps)
+    };
+    assert_eq!(
+        order(WorkloadKind::VideoAiSegmentation, &caps),
+        [
+            HardwareBackend::OpenVinoNpu,
+            HardwareBackend::Wgpu,
+            HardwareBackend::CpuSimd
+        ]
+    );
+    caps.compiled_features = vec!["linux-vulkan"];
+    assert_eq!(
+        order(WorkloadKind::VideoAiSegmentation, &caps),
+        [HardwareBackend::CpuSimd]
+    );
+    assert_eq!(
+        order(WorkloadKind::VideoCompositing, &caps),
+        [HardwareBackend::Wgpu, HardwareBackend::CpuSimd]
+    );
+}

@@ -103,6 +103,9 @@ pub(crate) mod meeting_layout {
 
     // Meeting control strip (toolbar)
     pub const TOOLBAR_HEIGHT_POINTS: f32 = 56.;
+    // Linux meeting controls need a little more vertical room for the full
+    // 48pt hit targets and their labels inside the client decorated window.
+    pub const LINUX_TOOLBAR_HEIGHT_POINTS: f32 = 68.;
     pub const TOOLBAR_PADDING_X_POINTS: f32 = 12.;
     pub const TOOLBAR_GROUP_GAP_POINTS: f32 = 8.;
     pub const TOOLBAR_CONTROL_HEIGHT_POINTS: f32 = 48.;

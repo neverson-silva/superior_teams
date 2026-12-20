@@ -20,6 +20,9 @@ use std::{
 
 use crossbeam_queue::ArrayQueue;
 
+mod conversion;
+use conversion::{RawFrameConversion, capture_video_format};
+
 use superiorteams_media_core::{
     clock::TimestampClockDomain,
     frame::{
@@ -52,7 +55,11 @@ const DEQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCONNECT_RECOVERY_ATTEMPTS: u32 = 15;
 const DISCONNECT_RECOVERY_BASE_DELAY: Duration = Duration::from_millis(250);
-const FORMAT_PREFERENCE: [[u8; 4]; 4] = [*b"NV12", *b"P010", *b"YUYV", *b"GREY"];
+const FORMAT_PREFERENCE: [[u8; 4]; 22] = [
+    *b"NV12", *b"P010", *b"YUYV", *b"YU12", *b"YV12", *b"NV21", *b"UYVY", *b"YVYU", *b"VYUY",
+    *b"RGB3", *b"BGR3", *b"AR24", *b"XR24", *b"AB24", *b"XB24", *b"RA24", *b"RX24", *b"BA24",
+    *b"BX24", *b"BGR4", *b"RGB4", *b"GREY",
+];
 
 /// Failure categories used in reports and tests. They preserve common Linux
 /// device states without relying on localized kernel error messages.
@@ -198,6 +205,8 @@ pub struct LinuxV4l2CaptureModeRequest {
     pub width: u32,
     pub height: u32,
     pub pixel_format: [u8; 4],
+    /// Frames per second as a rational, e.g. 30/1. This is the inverse of
+    /// V4L2's time-per-frame fraction reported by `LinuxV4l2NegotiatedMode`.
     pub frame_rate_numerator: u32,
     pub frame_rate_denominator: u32,
 }
@@ -954,7 +963,7 @@ fn validate_mode_request(
             fourcc_string(request.pixel_format),
         ));
     }
-    linux_v4l2_video_format(request.pixel_format, request.width, request.height, 0)?;
+    capture_video_format(request.pixel_format, request.width, request.height, 0)?;
     Ok(())
 }
 
@@ -979,7 +988,8 @@ fn fourcc_string(fourcc: [u8; 4]) -> String {
 }
 
 /// Active V4L2 capture. Frames retain their dequeued MMAP buffer until the
-/// final `VideoFrame` lease is released.
+/// final `VideoFrame` lease is released. Additional raw camera layouts are
+/// normalized into immutable owned CPU frames before the driver buffer is requeued.
 pub struct LinuxV4l2Capture {
     path: PathBuf,
     format: VideoFormat,
@@ -1152,6 +1162,8 @@ impl LinuxV4l2Capture {
         &self.path
     }
 
+    /// Frame layout delivered to consumers after any packing conversion.
+    /// `mode()` reports the original camera FourCC instead.
     pub fn format(&self) -> &VideoFormat {
         &self.format
     }
@@ -1223,7 +1235,7 @@ pub struct LinuxV4l2CaptureMetrics {
     pub frames_received: u64,
     pub frames_rejected: u64,
     /// Bytes copied from V4L2 MMAP frames into owned CPU frame storage. This
-    /// path keeps the value at zero and exposes buffers through native leases.
+    /// includes packing conversion. Direct native layouts keep it at zero.
     pub owned_cpu_copy_bytes: u64,
     pub driver_monotonic_timestamps: u64,
     pub fallback_timestamps: u64,
@@ -2181,7 +2193,19 @@ fn capture_worker(
             }
         },
     };
-    let mut video_format = match linux_v4l2_video_format(
+    let conversion = match RawFrameConversion::new(
+        selected_format.fourcc.repr,
+        selected_format.width,
+        selected_format.height,
+        selected_format.stride,
+    ) {
+        Ok(conversion) => conversion,
+        Err(error) => {
+            let _ = ready_sender.send(Err(error.clone()));
+            return Err(error);
+        }
+    };
+    let mut video_format = match capture_video_format(
         selected_format.fourcc.repr,
         selected_format.width,
         selected_format.height,
@@ -2318,10 +2342,16 @@ fn capture_worker(
             buffer,
             &video_format,
             &native_format,
+            conversion.as_ref(),
             stream_started,
             &metrics,
         ) {
             Ok(frame) => {
+                if frame.cpu_bytes().is_some() {
+                    // Conversion output owns its pixels, so no driver lease
+                    // crosses into downstream inference/preview processing.
+                    queue_v4l2_buffer(handle.fd(), index)?;
+                }
                 enqueue_frame(&frames, &metrics, frame);
                 if control
                     .fault_injection
@@ -2923,7 +2953,7 @@ fn select_capture_format(
     current: Format,
     mode_restore: &mut V4l2ModeRestore,
 ) -> Result<Format, LinuxV4l2CaptureError> {
-    if linux_v4l2_video_format(
+    if capture_video_format(
         current.fourcc.repr,
         current.width,
         current.height,
@@ -2951,7 +2981,7 @@ fn select_capture_format(
     }
     let mut last_reason = None;
     for candidate in candidates {
-        if linux_v4l2_video_format(candidate, current.width, current.height, 0).is_err() {
+        if capture_video_format(candidate, current.width, current.height, 0).is_err() {
             continue;
         }
         mode_restore.mark_changed_mode()?;
@@ -2960,7 +2990,7 @@ fn select_capture_format(
             current.height,
             FourCC::new(&candidate),
         )) {
-            Ok(negotiated) => match linux_v4l2_video_format(
+            Ok(negotiated) => match capture_video_format(
                 negotiated.fourcc.repr,
                 negotiated.width,
                 negotiated.height,
@@ -2992,6 +3022,7 @@ fn native_v4l2_frame(
     buffer: &Arc<LinuxV4l2NativeVideoFrame>,
     mapped_format: &VideoFormat,
     frame_format: &VideoFormat,
+    conversion: Option<&RawFrameConversion>,
     stream_started: Instant,
     metrics: &CaptureStats,
 ) -> Result<VideoFrame, LinuxV4l2CaptureError> {
@@ -3010,6 +3041,54 @@ fn native_v4l2_frame(
             actual: memory_plane.length,
         });
     }
+    let flags = BufferFlags::from(metadata.flags);
+    let timestamp = v4l::timestamp::Timestamp::from(metadata.timestamp);
+    let (timestamp_ns, clock_domain) = if flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
+        && timestamp.sec >= 0
+        && timestamp.usec >= 0
+    {
+        metrics
+            .driver_monotonic_timestamps
+            .fetch_add(1, Ordering::Relaxed);
+        (
+            ((timestamp.sec as u128 * 1_000_000_000) + (timestamp.usec as u128 * 1_000))
+                .min(u64::MAX as u128) as u64,
+            TimestampClockDomain::SystemMonotonic,
+        )
+    } else {
+        metrics.fallback_timestamps.fetch_add(1, Ordering::Relaxed);
+        (
+            stream_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            TimestampClockDomain::Unknown,
+        )
+    };
+    if let Some(conversion) = conversion {
+        // SAFETY: DQBUF owns this index for the duration of this copy, and
+        // bytes_used was checked against the live read-only MMAP mapping.
+        let source =
+            unsafe { std::slice::from_raw_parts(memory_plane.address as *const u8, bytes_used) };
+        let mut pixels = Vec::new();
+        conversion.convert_into(source, &mut pixels)?;
+        metrics
+            .owned_cpu_copy_bytes
+            .fetch_add(pixels.len() as u64, Ordering::Relaxed);
+        metrics.cpu_mapped_frames.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .cpu_mapped_bytes
+            .fetch_add(bytes_used as u64, Ordering::Relaxed);
+        return VideoFrame::from_cpu_with_transform(
+            VideoFrameMetadata {
+                sequence: u64::from(metadata.sequence),
+                timestamp_ns,
+                clock_domain,
+                format: mapped_format.clone(),
+            },
+            Arc::from(pixels),
+            buffer.frame_transform,
+        )
+        .map_err(LinuxV4l2CaptureError::InvalidFrameFormat);
+    }
+    let mut planes = [V4l2PlaneView::default(); 2];
     let required = mapped_format
         .planes
         .iter()
@@ -3025,7 +3104,6 @@ fn native_v4l2_frame(
             actual: bytes_used,
         });
     }
-    let mut planes = [V4l2PlaneView::default(); 2];
     for (index, layout) in mapped_format.planes.iter().enumerate() {
         let offset = layout
             .offset
@@ -3066,27 +3144,6 @@ fn native_v4l2_frame(
             planes,
             plane_count: mapped_format.planes.len(),
         })
-    };
-    let flags = BufferFlags::from(metadata.flags);
-    let timestamp = v4l::timestamp::Timestamp::from(metadata.timestamp);
-    let (timestamp_ns, clock_domain) = if flags.contains(BufferFlags::TIMESTAMP_MONOTONIC)
-        && timestamp.sec >= 0
-        && timestamp.usec >= 0
-    {
-        metrics
-            .driver_monotonic_timestamps
-            .fetch_add(1, Ordering::Relaxed);
-        (
-            ((timestamp.sec as u128 * 1_000_000_000) + (timestamp.usec as u128 * 1_000))
-                .min(u64::MAX as u128) as u64,
-            TimestampClockDomain::SystemMonotonic,
-        )
-    } else {
-        metrics.fallback_timestamps.fetch_add(1, Ordering::Relaxed);
-        (
-            stream_started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            TimestampClockDomain::Unknown,
-        )
     };
     let resource: Arc<dyn NativeFrameResource> = buffer.clone();
     let frame = VideoFrame::from_native(
@@ -3316,6 +3373,20 @@ fn export_v4l2_dmabuf_plane(
 #[cfg(feature = "test-fault-injection")]
 pub mod test_support {
     use super::*;
+
+    pub fn normalize_raw_frame(
+        fourcc: [u8; 4],
+        width: u32,
+        height: u32,
+        stride: u32,
+        source: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<VideoFormat, LinuxV4l2CaptureError> {
+        let conversion = RawFrameConversion::new(fourcc, width, height, stride)?
+            .ok_or_else(|| LinuxV4l2CaptureError::UnsupportedPixelFormat(fourcc_string(fourcc)))?;
+        conversion.convert_into(source, output)?;
+        Ok(conversion.output)
+    }
 
     #[derive(Clone, Copy)]
     pub enum RecoveryErrorCase {

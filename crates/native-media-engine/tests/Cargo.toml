@@ -151,6 +151,10 @@ name = "linux_v4l2_capture"
 path = "linux/v4l2_capture.rs"
 
 [[test]]
+name = "linux_v4l2_camera_formats"
+path = "linux/v4l2_camera_formats.rs"
+
+[[test]]
 name = "linux_screen_capture_route"
 path = "linux/screen_capture_route.rs"
 

@@ -90,6 +90,7 @@ pub fn ui_issue_json(code: &str) -> String {
         "meeting_camera_open" => "errors.meeting_camera_open",
         "meeting_camera" | "meeting_camera_start" => "errors.meeting_camera_start",
         "meeting_microphone" | "meeting_mute" => "errors.meeting_microphone_start",
+        "meeting_microphone_device" => "errors.meeting_microphone_device",
         "meeting_request"
         | "meeting_identity"
         | "meeting_relay_auth"

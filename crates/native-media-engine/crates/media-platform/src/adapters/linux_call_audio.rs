@@ -312,8 +312,21 @@ impl VoiceCapture for PipeWireVoiceCapture {
 }
 
 impl PipeWireVoiceCapture {
+    fn compact(&mut self) {
+        if self.position == 0 {
+            return;
+        }
+        let remaining = self.end.saturating_sub(self.position);
+        if remaining > 0 {
+            self.pcm.copy_within(self.position..self.end, 0);
+        }
+        self.position = 0;
+        self.end = remaining;
+    }
+
     fn fill(&mut self) -> Result<(), CallAudioError> {
-        for _ in 0..8 {
+        self.compact();
+        for _ in 0..16 {
             let Some(block) = self.device.next_block(Duration::ZERO).map_err(backend)? else {
                 break;
             };
@@ -340,10 +353,16 @@ impl PipeWireVoiceCapture {
             let frames_to_keep =
                 usize::try_from(scaled / u64::from(self.source_format.sample_rate_hz()))
                     .unwrap_or(usize::MAX);
-            self.rate_remainder = scaled % u64::from(self.source_format.sample_rate_hz());
             if frames_to_keep > self.pcm.len().saturating_sub(self.end) {
+                self.compact();
+            }
+            if frames_to_keep > self.pcm.len().saturating_sub(self.end) {
+                if self.end.saturating_sub(self.position) >= OPUS_FRAME_SAMPLES {
+                    break;
+                }
                 return Err(backend("microphone conversion buffer capacity exceeded"));
             }
+            self.rate_remainder = scaled % u64::from(self.source_format.sample_rate_hz());
             if self.converter.source_format() == self.converter.target_format() {
                 let samples = frames_to_keep.min(input_frames);
                 self.pcm[self.end..self.end + samples].copy_from_slice(&block.samples()[..samples]);
@@ -674,11 +693,7 @@ fn prepare_bluetooth_headset(
     let (profile_name, profile_restore) = if is_voice_profile(&card.active_profile) {
         (card.active_profile.clone(), None)
     } else {
-        let Some(profile) = card
-            .profiles
-            .iter()
-            .find(|profile| is_voice_profile(&profile.name) && profile.available)
-        else {
+        let Some(profile) = preferred_voice_profile(&card.profiles) else {
             return Err(backend(format!(
                 "Bluetooth headset '{}' does not advertise an HFP/HSP voice profile",
                 card.device_name
@@ -717,6 +732,9 @@ fn headset_matches(input_name: &str, device_name: &str) -> bool {
     let Some(device_suffix) = device_name.strip_prefix("bluez_card.") else {
         return false;
     };
+    if device_suffix.is_empty() {
+        return false;
+    }
     let Some(input_suffix) = input_name.strip_prefix("bluez_input.") else {
         return false;
     };
@@ -724,6 +742,22 @@ fn headset_matches(input_name: &str, device_name: &str) -> bool {
         || input_suffix
             .strip_prefix(device_suffix)
             .is_some_and(|tail| tail.starts_with('.'))
+}
+
+fn preferred_voice_profile(
+    profiles: &[crate::linux::LinuxPipeWireBluetoothProfile],
+) -> Option<&crate::linux::LinuxPipeWireBluetoothProfile> {
+    // Prefer wideband HFP (headset-head-unit / mSBC) over narrowband CVSD (8 kHz).
+    const PREFERRED_ORDER: [&str; 3] = [
+        "headset-head-unit",
+        "headset-head-unit-msbc",
+        "headset-head-unit-cvsd",
+    ];
+    PREFERRED_ORDER.iter().find_map(|name| {
+        profiles
+            .iter()
+            .find(|profile| profile.available && profile.name == *name)
+    })
 }
 
 fn is_voice_profile(profile: &str) -> bool {

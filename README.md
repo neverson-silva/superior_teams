@@ -107,12 +107,11 @@ The normal development launcher does not enable the profiling feature. Build and
 ```sh
 CARGO_TARGET_DIR="$PWD/crates/target" \
 SUPERIOR_TEAMS_PROFILE_LOG=/tmp/superior-teams-profile.jsonl \
-SUPERIOR_TEAMS_GPU_TRACE_PATH=/tmp/superior-teams-gpu-trace.json \
 cargo run --manifest-path crates/desktop/Cargo.toml \
   --bin superior-teams-desktop --features dev-profiling
 ```
 
-This debug-only mode records instrumented tracing spans and process samples to JSON Lines, plus a GPU frame trace when the graphics adapter supports timestamp queries. Collection starts automatically. `SUPERIOR_TEAMS_PROFILE_LOG` and `SUPERIOR_TEAMS_GPU_TRACE_PATH` choose output paths; without overrides, the JSONL goes to the system temporary directory and the GPU trace defaults to `target/superior-teams-profiling/gpu-trace.json` relative to the app's working directory.
+This debug-only mode records instrumented tracing spans and process samples to JSON Lines. Collection starts automatically. `SUPERIOR_TEAMS_PROFILE_LOG` chooses the output path; without an override, the JSONL goes to the system temporary directory.
 
 Process samples use a 250 ms interval by default. Set `SUPERIOR_TEAMS_PROFILE_INTERVAL_MS` to a value from 100 to 10,000 ms to change it. Set `SUPERIOR_TEAMS_PROFILING=0` to disable collection in a profiling build. JSONL files rotate at 32 MiB and keep up to five previous parts. The instrumentation records selected lifecycle, UI, network, persistence, and process metrics; it does not record message bodies, tokens, or URLs. Profiling adds overhead, so use it to locate work and compare runs under the same build and workload.
 

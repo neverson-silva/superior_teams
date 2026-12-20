@@ -259,6 +259,7 @@ mod vision_impl {
 
                 self.inferences_completed += 1;
                 Ok(SegmentationMask {
+                    is_alpha_matte: false,
                     width: mw as u32,
                     height: mh as u32,
                     timestamp_ns: meta.timestamp_ns,

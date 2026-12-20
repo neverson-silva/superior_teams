@@ -219,6 +219,7 @@ pub struct AppRoot {
     window_display_subscription: Option<gpui::Subscription>,
     main_window_display_id: Option<gpui::DisplayId>,
     chat_activation_subscription: Option<gpui::Subscription>,
+    window_visibility_subscription: Option<gpui::Subscription>,
     conversation_search_subscription: Option<gpui::Subscription>,
     composer_media_search_tasks: HashMap<crate::domain::rich_media::RichMediaKind, gpui::Task<()>>,
     main_window_active: bool,
@@ -439,7 +440,8 @@ pub struct AppRoot {
         target_os = "linux",
         all(target_os = "macos", feature = "dev-profiling")
     ))]
-    desktop_notification_windows: HashMap<String, gpui::AnyWindowHandle>,
+    desktop_notification_windows:
+        HashMap<String, gpui::WindowHandle<crate::ui::notifications::DesktopNotificationView>>,
     main_window: Option<WindowHandle<AppRoot>>,
     authentication_window_bounds: Option<Bounds<gpui::Pixels>>,
     meeting_prejoin_window: Option<WindowHandle<MeetingView>>,
@@ -753,7 +755,11 @@ impl AppRoot {
                 settings
             })
             .migrate();
-        let device_settings = preferences.device_settings.clone().unwrap_or_default();
+        let device_settings = preferences
+            .device_settings
+            .clone()
+            .unwrap_or_default()
+            .migrate_legacy_mirror_default();
         if let Err(error) = settings::apply_device_media_effects(&backend, &device_settings) {
             eprintln!("[settings] could not apply saved media effects: {error}");
         }
@@ -1051,6 +1057,7 @@ impl AppRoot {
             window_display_subscription: None,
             main_window_display_id: None,
             chat_activation_subscription: None,
+            window_visibility_subscription: None,
             conversation_search_subscription: None,
             composer_media_search_tasks: HashMap::new(),
             main_window_active: false,

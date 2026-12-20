@@ -54,6 +54,7 @@ impl PersonSegmentationPort for CpuHeuristicSegmenter {
         }
 
         Ok(SegmentationMask {
+            is_alpha_matte: false,
             width: w,
             height: h,
             timestamp_ns: meta.timestamp_ns,

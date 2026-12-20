@@ -2050,6 +2050,8 @@ impl AppRoot {
         options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
         WindowRole::MeetingPrejoin.configure_options(&mut options);
         policy.configure_window_options(&mut options);
+        #[cfg(target_os = "linux")]
+        configure_linux_meeting_window_options(&mut options);
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
@@ -2059,6 +2061,8 @@ impl AppRoot {
             options,
             move |window, cx| {
                 WindowRole::MeetingPrejoin.configure_native(window, None, cx);
+                #[cfg(target_os = "linux")]
+                configure_effective_linux_meeting_background(window);
                 #[cfg(target_os = "macos")]
                 crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&title);
@@ -2135,6 +2139,8 @@ impl AppRoot {
         options.app_owns_titlebar_drag = cfg!(target_os = "macos") || cfg!(target_os = "linux");
         WindowRole::MeetingPrejoin.configure_options(&mut options);
         policy.configure_window_options(&mut options);
+        #[cfg(target_os = "linux")]
+        configure_linux_meeting_window_options(&mut options);
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(window_title.clone()));
         }
@@ -2144,6 +2150,8 @@ impl AppRoot {
             options,
             move |window, cx| {
                 WindowRole::MeetingPrejoin.configure_native(window, None, cx);
+                #[cfg(target_os = "linux")]
+                configure_effective_linux_meeting_background(window);
                 #[cfg(target_os = "macos")]
                 crate::ui::windowing::position_meeting_titlebar_traffic_lights(window);
                 window.set_window_title(&window_title);
@@ -2246,6 +2254,8 @@ impl AppRoot {
         };
         WindowRole::LiveMeeting.configure_options(&mut options);
         policy.configure_window_options(&mut options);
+        #[cfg(target_os = "linux")]
+        configure_linux_meeting_window_options(&mut options);
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(SharedString::from(title.clone()));
         }
@@ -2255,6 +2265,8 @@ impl AppRoot {
             options,
             move |window, cx| {
                 WindowRole::LiveMeeting.configure_native(window, None, cx);
+                #[cfg(target_os = "linux")]
+                configure_effective_linux_meeting_background(window);
                 window.set_window_title(&title);
                 #[cfg(target_os = "macos")]
                 crate::ui::windowing::position_titlebar_traffic_lights_for_height(
@@ -2284,6 +2296,27 @@ impl AppRoot {
             cx,
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_meeting_window_options(options: &mut gpui::WindowOptions) {
+    // Set transparency before GPUI creates the native surface. Changing the
+    // background after opening leaves an opaque square beneath the rounded
+    // client frame and its shadow.
+    options.window_background = gpui::WindowBackgroundAppearance::Transparent;
+}
+
+#[cfg(target_os = "linux")]
+fn configure_effective_linux_meeting_background(window: &mut gpui::Window) {
+    let appearance = if matches!(
+        window.window_decorations(),
+        gpui::Decorations::Client { .. }
+    ) {
+        gpui::WindowBackgroundAppearance::Transparent
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    };
+    window.set_background_appearance(appearance);
 }
 
 fn prejoin_window_bounds(

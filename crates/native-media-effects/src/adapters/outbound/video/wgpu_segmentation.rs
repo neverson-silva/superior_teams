@@ -1,194 +1,286 @@
-//! WGPU ONNX inference adapter for Linux segmentation.
-//!
-//! The ONNX graph and preprocessing are shared with the CPU segmenter. The GPU
-//! session, compiled execution plan, and model weights are retained across
-//! frames; only the live input tensor changes on the hot path.
-
-use rustc_hash::FxHashMap;
-use superiorteams_media_core::frame::VideoFrame;
-use yscv_kernels::GpuBackend;
-use yscv_onnx::{
-    CompiledGpuPlan, GpuWeightCache, OnnxModel, compile_gpu_plan, load_onnx_model,
-    plan_gpu_execution, run_compiled_gpu, run_onnx_model_gpu_cached,
-};
-use yscv_tensor::Tensor;
-
-use crate::adapters::outbound::video::neural_segmentation::{
-    FrameInputPreprocessor, SelfieModelVariant, calibrated_mask,
-};
+//! Linux execution plan specialized for the bundled square Selfie graph.
+//! yscv loads weights and folds activations. Shape-only nodes are constant
+//! for this graph. All data-dependent operations run on the selected GPU.
+use super::neural_segmentation::{FrameInputPreprocessor, SelfieModelVariant, calibrated_mask};
 use crate::application::ports::outbound::{PersonSegmentationPort, SegmentationMask};
-use crate::domain::compute::{HardwareBackend, QualityProfile};
-use crate::domain::errors::EffectsError;
+use crate::domain::{compute::HardwareBackend, errors::EffectsError};
+use std::collections::HashMap;
+use superiorteams_media_core::frame::VideoFrame;
+use wgpu::util::DeviceExt;
+use yscv_onnx::{Attr, OnnxAttribute, load_onnx_model};
 
-const VARIANT: SelfieModelVariant = SelfieModelVariant::Landscape;
+const SIDE: usize = 256;
+const PIXELS: usize = SIDE * SIDE;
 
-/// Reusable WGPU execution session for the embedded landscape segmentation
-/// model. Construction includes a real warm-up inference and plan compilation.
 pub struct WgpuOnnxSegmenter {
-    _model: OnnxModel,
-    compiled: CompiledGpuPlan,
-    gpu: GpuBackend,
-    output_name: String,
+    adapter: String,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    layers: Vec<(wgpu::BindGroup, u32)>,
+    input: wgpu::Buffer,
+    output: wgpu::Buffer,
+    staging: wgpu::Buffer,
     preprocessor: FrameInputPreprocessor,
     inferences_completed: u64,
 }
-
+fn incompatible() -> EffectsError {
+    EffectsError::ModelIncompatible("unexpected square Selfie ONNX graph".into())
+}
 impl WgpuOnnxSegmenter {
     pub fn try_new() -> Result<Self, EffectsError> {
-        Self::initialize().map_err(|error| match error {
-            EffectsError::BackendUnavailable(_) => error,
-            _ => EffectsError::BackendInitializationFailed(error.to_string()),
-        })
+        Self::try_new_with_selector(super::wgpu_compositor::WgpuAdapterSelector::Auto)
     }
 
-    fn initialize() -> Result<Self, EffectsError> {
-        let model = load_onnx_model(VARIANT.model_bytes()).map_err(|e| {
-            EffectsError::ModelIncompatible(format!("WGPU ONNX model load failed: {e}"))
-        })?;
-        let input_name = model.inputs.first().cloned().ok_or_else(|| {
-            EffectsError::ModelIncompatible("segmentation model has no input tensor".to_owned())
-        })?;
-        let output_name = model.outputs.first().cloned().ok_or_else(|| {
-            EffectsError::ModelIncompatible("segmentation model has no output tensor".to_owned())
-        })?;
-
-        let gpu = GpuBackend::new().map_err(|e| {
-            EffectsError::BackendUnavailable(format!("WGPU inference device unavailable: {e}"))
-        })?;
-        let adapter_name = gpu.adapter_name().to_ascii_lowercase();
-        if ["llvmpipe", "lavapipe", "swiftshader", "software rasterizer"]
-            .iter()
-            .any(|marker| adapter_name.contains(marker))
+    pub fn try_new_with_selector(
+        selector: super::wgpu_compositor::WgpuAdapterSelector,
+    ) -> Result<Self, EffectsError> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(target_os = "linux")]
         {
-            return Err(EffectsError::BackendUnavailable(format!(
-                "WGPU selected a software adapter ({})",
-                gpu.adapter_name()
+            descriptor.backends = wgpu::Backends::VULKAN;
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let adapter = super::wgpu_compositor::request_adapter_with_selector(&instance, selector)
+            .filter(|a| {
+                matches!(
+                    a.get_info().device_type,
+                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+                )
+            })
+            .ok_or_else(|| EffectsError::BackendUnavailable("no matching hardware GPU".into()))?;
+        let (device, queue) = super::wgpu_compositor::request_device_blocking(&adapter)
+            .map_err(|e| EffectsError::BackendInitializationFailed(e.to_string()))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Selfie"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("selfie.wgsl").into()),
+        });
+        if pollster::block_on(scope.pop()).is_some() {
+            return Err(EffectsError::BackendInitializationFailed(format!(
+                "{:?}",
+                pollster::block_on(module.get_compilation_info())
             )));
         }
-
-        let (width, height) = VARIANT.dims();
-        let input = Tensor::from_vec(vec![1, 3, height, width], vec![0.5; width * height * 3])
-            .map_err(|e| {
-                EffectsError::ModelIncompatible(format!("WGPU input tensor creation failed: {e}"))
-            })?;
-        let plan = plan_gpu_execution(&model);
-        let mut weight_cache = GpuWeightCache::new();
-        let mut warmup_inputs = rustc_hash::FxHashMap::default();
-        warmup_inputs.insert(input_name.clone(), input.clone());
-        let warmup =
-            run_onnx_model_gpu_cached(&gpu, &model, warmup_inputs, &mut weight_cache, Some(&plan))
-                .map_err(|e| {
-                    EffectsError::BackendInitializationFailed(format!(
-                        "WGPU segmentation warm-up failed: {e}"
-                    ))
-                })?;
-        validate_output(&warmup, &output_name, width * height)?;
-        if gpu.take_dispatch_count() == 0 {
-            return Err(EffectsError::BackendUnavailable(
-                "WGPU ONNX runtime produced a CPU-only warm-up; no GPU inference nodes were dispatched"
-                    .to_owned(),
-            ));
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Selfie"),
+            layout: None,
+            module: &module,
+            entry_point: Some("infer"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let model = load_onnx_model(SelfieModelVariant::Square.model_bytes())
+            .map_err(|_| incompatible())?;
+        let buffer = |size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        use wgpu::BufferUsages as U;
+        let input = buffer((PIXELS * 12) as u64, U::STORAGE | U::COPY_DST);
+        let staging = buffer((PIXELS * 4) as u64, U::MAP_READ | U::COPY_DST);
+        let mut tensors =
+            HashMap::from([(model.inputs[0].as_str(), (input.clone(), SIDE as u32, 3u32))]);
+        let mut layers = Vec::new();
+        let layout = pipeline.get_bind_group_layout(0);
+        for node in &model.nodes {
+            let op = match node.op_type.as_str() {
+                "Conv" => 0,
+                "Conv_Relu" => 1,
+                "Conv_HardSwish" => 2,
+                "ReduceMean" => 3,
+                "Sigmoid" => 4,
+                "Mul" => 5,
+                "Add" => 6,
+                // The three Shape/Slice/Concat subgraphs only specify 2x upsampling.
+                "Shape" | "Slice" | "Concat" => continue,
+                "Resize" => 7,
+                "DepthToSpace" => 8,
+                _ => return Err(incompatible()),
+            };
+            let (a, side, channels) = tensors
+                .get(node.inputs[0].as_str())
+                .ok_or_else(incompatible)?;
+            let (mut out_side, mut out_channels) = (*side, *channels);
+            let (mut n, mut kernel, mut stride, mut pad) = (0, 0, 1, 0);
+            let mut b = a.clone();
+            let mut bias = a.clone();
+            match op {
+                0..=2 => {
+                    let weights = model
+                        .initializers
+                        .get(&node.inputs[1])
+                        .ok_or_else(incompatible)?;
+                    let &[oc, ic, k, kw] = weights.shape() else {
+                        return Err(incompatible());
+                    };
+                    let attr = |key| match node.attributes.get(&key) {
+                        Some(OnnxAttribute::Ints(v)) => Ok(v[0] as u32),
+                        _ => Err(incompatible()),
+                    };
+                    stride = attr(Attr::Strides)?;
+                    pad = attr(Attr::Pads)?;
+                    n = ic as u32;
+                    kernel = k as u32;
+                    out_channels = oc as u32;
+                    if k != kw
+                        || !(n == *channels || (n == 1 && out_channels == *channels && k > 1))
+                        || !matches!(stride, 1 | 2)
+                    {
+                        return Err(incompatible());
+                    }
+                    out_side /= stride;
+                    let upload = |data: &[f32]| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: None,
+                            contents: bytemuck::cast_slice(data),
+                            usage: U::STORAGE,
+                        })
+                    };
+                    b = upload(weights.data());
+                    bias = upload(
+                        model
+                            .initializers
+                            .get(&node.inputs[2])
+                            .ok_or_else(incompatible)?
+                            .data(),
+                    );
+                }
+                3 => out_side = 1,
+                5 | 6 => {
+                    let (other, s, c) = tensors
+                        .get(node.inputs[1].as_str())
+                        .ok_or_else(incompatible)?;
+                    if c != channels || *s != if op == 5 { 1 } else { *side } {
+                        return Err(incompatible());
+                    }
+                    b = other.clone();
+                }
+                7 => out_side *= 2,
+                8 if *channels == 4 => {
+                    out_side *= 2;
+                    out_channels = 1;
+                }
+                8 => return Err(incompatible()),
+                _ => {}
+            }
+            let count = out_side * out_side * out_channels;
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[
+                    op, *side, out_side, count, n, kernel, stride, pad,
+                ]),
+                usage: U::UNIFORM,
+            });
+            let dst = buffer(count as u64 * 4, U::STORAGE | U::COPY_SRC);
+            let entries = [&params, a, &b, &bias, &dst]
+                .into_iter()
+                .enumerate()
+                .map(|(binding, buf)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buf.as_entire_binding(),
+                })
+                .collect::<Vec<_>>();
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&node.op_type),
+                layout: &layout,
+                entries: &entries,
+            });
+            layers.push((group, count.div_ceil(128)));
+            tensors.insert(&node.outputs[0], (dst, out_side, out_channels));
         }
-
-        let compiled =
-            compile_gpu_plan(&gpu, &model, &plan, &mut weight_cache, &input_name, &input).map_err(
-                |e| {
-                    EffectsError::BackendInitializationFailed(format!(
-                        "WGPU segmentation plan compilation failed: {e}"
-                    ))
-                },
-            )?;
-        if compiled.ops_count() == 0 {
-            return Err(EffectsError::BackendUnavailable(
-                "WGPU ONNX graph compiled without GPU compute operations".to_owned(),
-            ));
+        let (output, side, channels) = tensors
+            .remove(model.outputs[0].as_str())
+            .ok_or_else(incompatible)?;
+        if side != SIDE as u32 || channels != 1 {
+            return Err(incompatible());
         }
-        let compiled_warmup = run_compiled_gpu(&gpu, &compiled, input.data()).map_err(|e| {
-            EffectsError::BackendInitializationFailed(format!(
-                "WGPU compiled plan warm-up failed: {e}"
-            ))
-        })?;
-        validate_output(&compiled_warmup, &output_name, width * height)?;
-
-        Ok(Self {
-            _model: model,
-            compiled,
-            gpu,
-            output_name,
+        let session = Self {
+            adapter: adapter.get_info().name,
+            device,
+            queue,
+            pipeline,
+            layers,
+            input,
+            output,
+            staging,
             preprocessor: FrameInputPreprocessor::new(),
             inferences_completed: 0,
-        })
+        };
+        session.infer(&vec![0.5; PIXELS * 3], 0)?;
+        Ok(session)
     }
-
     pub fn adapter_name(&self) -> &str {
-        self.gpu.adapter_name()
+        &self.adapter
     }
-
     pub fn inferences_completed(&self) -> u64 {
         self.inferences_completed
     }
-
-    fn infer(&self, data: &[f32]) -> Result<Vec<f32>, EffectsError> {
-        let outputs = run_compiled_gpu(&self.gpu, &self.compiled, data).map_err(|e| {
-            EffectsError::DeviceLost(format!("WGPU segmentation inference failed: {e}"))
-        })?;
-        validate_output(
-            &outputs,
-            &self.output_name,
-            VARIANT.dims().0 * VARIANT.dims().1,
-        )?;
-        outputs
-            .get(&self.output_name)
-            .map(|tensor| tensor.data().to_vec())
-            .ok_or_else(|| {
-                EffectsError::InferenceFailed("WGPU output tensor disappeared".to_owned())
-            })
+    fn infer(&self, input: &[f32], timestamp: u64) -> Result<SegmentationMask, EffectsError> {
+        #[cfg(debug_assertions)]
+        if crate::blur_trace() {
+            eprintln!(
+                "blur inference_gpu={} dispatches={} upload_bytes={} readback_bytes={}",
+                self.adapter,
+                self.layers.len(),
+                self.input.size(),
+                self.staging.size()
+            );
+        }
+        self.queue
+            .write_buffer(&self.input, 0, bytemuck::cast_slice(input));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            for (group, count) in &self.layers {
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(*count, 1, 1);
+            }
+        }
+        encoder.copy_buffer_to_buffer(&self.output, 0, &self.staging, 0, self.output.size());
+        self.queue.submit([encoder.finish()]);
+        let slice = self.staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
+        rx.recv()
+            .map_err(|e| EffectsError::DeviceLost(e.to_string()))?
+            .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
+        let result = {
+            let data = slice
+                .get_mapped_range()
+                .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
+            calibrated_mask(bytemuck::cast_slice(&data), SIDE, SIDE, timestamp)
+        };
+        self.staging.unmap();
+        result
     }
 }
-
-fn validate_output(
-    outputs: &FxHashMap<String, Tensor>,
-    output_name: &str,
-    expected_elements: usize,
-) -> Result<(), EffectsError> {
-    let output = outputs.get(output_name).ok_or_else(|| {
-        EffectsError::ModelIncompatible(format!(
-            "WGPU inference omitted segmentation output {output_name:?}"
-        ))
-    })?;
-    if output.data().len() != expected_elements
-        || output.data().iter().any(|value| !value.is_finite())
-    {
-        return Err(EffectsError::ModelIncompatible(format!(
-            "WGPU segmentation output has {} values; expected {expected_elements} finite values",
-            output.data().len()
-        )));
-    }
-    Ok(())
-}
-
 impl PersonSegmentationPort for WgpuOnnxSegmenter {
     fn backend(&self) -> HardwareBackend {
         HardwareBackend::Wgpu
     }
-
-    fn set_quality(&mut self, _quality: QualityProfile) {}
-
     fn segment(&mut self, frame: &VideoFrame) -> Result<SegmentationMask, EffectsError> {
-        let metadata = frame.metadata();
-        let Some(bytes) = frame.cpu_bytes() else {
-            return Err(EffectsError::UnsupportedFormat(
-                "WGPU segmenter requires CPU-accessible frame bytes".to_owned(),
-            ));
-        };
-        let (width, height) = VARIANT.dims();
-        self.preprocessor
-            .prepare_input_nchw(bytes, &metadata.format, width, height)?;
-        let input = self.preprocessor.input().to_vec();
-        let output = self.infer(&input)?;
+        self.preprocessor.prepare_input_nchw(
+            frame.cpu_bytes().ok_or_else(|| {
+                EffectsError::UnsupportedFormat("GPU inference requires mapped pixels".into())
+            })?,
+            &frame.metadata().format,
+            SIDE,
+            SIDE,
+        )?;
+        let result = self.infer(self.preprocessor.input(), frame.metadata().timestamp_ns)?;
         self.inferences_completed += 1;
-        calibrated_mask(&output, width, height, metadata.timestamp_ns)
+        Ok(result)
     }
-
     fn reset(&mut self) {}
 }

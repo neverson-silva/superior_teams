@@ -282,7 +282,8 @@ pub(crate) fn notification_options(
     preferred: Option<gpui::DisplayId>,
 ) -> Option<gpui::WindowOptions> {
     use gpui::{WindowBounds, WindowOptions, size};
-    let position = super::notification_placement::system_notification_position();
+    let position =
+        super::notification_policy::resolve_system_position(cx.compositor_name()).position;
     let display = cx
         .displays()
         .into_iter()
@@ -297,7 +298,7 @@ pub(crate) fn notification_options(
             px(crate::ui::meeting::incoming_call_notification::INCOMING_NOTIFICATION_HEIGHT),
         ),
         px(16.),
-    );
+    )?;
     let mut options = WindowOptions {
         display_id,
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -315,20 +316,23 @@ pub(crate) fn notification_options(
     {
         options.show = true;
         options.window_decorations = Some(gpui::WindowDecorations::Client);
-        if cx.compositor_name() == "Wayland" {
-            use crate::ui::windowing::notification_placement::{
-                NotificationHorizontal, NotificationVertical,
-            };
+        if super::notification_policy::compositor_uses_wayland(cx.compositor_name()) {
             use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
             let mut anchor = Anchor::empty();
-            match position.horizontal {
-                NotificationHorizontal::Left => anchor |= Anchor::LEFT,
-                NotificationHorizontal::Right => anchor |= Anchor::RIGHT,
-                _ => {}
+            let (top, right, bottom, left) = position
+                .layer_shell_edges()
+                .unwrap_or((false, false, false, false));
+            if top {
+                anchor |= Anchor::TOP;
             }
-            match position.vertical {
-                NotificationVertical::Top => anchor |= Anchor::TOP,
-                NotificationVertical::Bottom => anchor |= Anchor::BOTTOM,
+            if right {
+                anchor |= Anchor::RIGHT;
+            }
+            if bottom {
+                anchor |= Anchor::BOTTOM;
+            }
+            if left {
+                anchor |= Anchor::LEFT;
             }
             let edge = px(16.);
             let zero = px(0.);
@@ -337,22 +341,14 @@ pub(crate) fn notification_options(
                 layer: Layer::Top,
                 anchor,
                 margin: Some((
-                    if anchor.contains(Anchor::TOP) {
+                    if top { edge } else { zero },
+                    if right && !position.is_horizontally_centered() {
                         edge
                     } else {
                         zero
                     },
-                    if anchor.contains(Anchor::RIGHT) {
-                        edge
-                    } else {
-                        zero
-                    },
-                    if anchor.contains(Anchor::BOTTOM) {
-                        edge
-                    } else {
-                        zero
-                    },
-                    if anchor.contains(Anchor::LEFT) {
+                    if bottom { edge } else { zero },
+                    if left && !position.is_horizontally_centered() {
                         edge
                     } else {
                         zero

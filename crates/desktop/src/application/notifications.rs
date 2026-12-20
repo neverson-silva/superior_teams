@@ -103,9 +103,24 @@ pub(crate) struct Notice {
     pub sender_id: Option<String>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub preview_enabled: bool,
+    /// True only for a chat message; test and call notices may carry text
+    /// unrelated to private message contents.
+    pub is_message: bool,
     pub sound: bool,
     pub call: bool,
     pub actions: Vec<(&'static str, String)>,
+}
+
+impl Notice {
+    /// Remove private message text before a platform backend sees the notice.
+    pub(crate) fn sanitize_hidden_message_preview(&mut self, fallback_body: &str) {
+        if !self.is_message || self.preview_enabled {
+            return;
+        }
+        self.title = self.sender_name.clone().unwrap_or_default();
+        self.body = fallback_body.to_owned();
+        self.actions.retain(|(action, _)| *action != "reply");
+    }
 }
 
 pub(crate) enum DesktopEvent {
@@ -115,7 +130,16 @@ pub(crate) enum DesktopEvent {
         reply: Option<String>,
     },
     Closed(String),
+    TimeoutPaused {
+        id: String,
+        paused: bool,
+    },
     Shown(String),
+    /// A custom window could not be created or placed; dispatch the retained
+    /// sanitized notice through the native backend.
+    CustomFailed(String),
+    /// The optional XWayland renderer could not create or place its window.
+    CustomUnavailable(String),
 }
 
 const STACK_LIMIT: usize = 3;

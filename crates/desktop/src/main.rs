@@ -42,6 +42,8 @@ pub mod syntax_highlighting;
 pub mod ui;
 
 fn main() {
+    infrastructure::local::configure_gpui_gpu_preference();
+
     #[cfg(debug_assertions)]
     if std::env::args().any(|arg| arg == "--meeting-feedback-preview")
         || std::env::var_os("SUPERIOR_MEETING_FEEDBACK_PREVIEW").is_some()

@@ -50,6 +50,13 @@ impl Render for AppRoot {
         self.notifications.set_window(window);
         if self.chat_activation_subscription.is_none() {
             self.main_window_active = window.is_window_active();
+            tracing::info!(
+                target: "superior_teams::window",
+                event = "main_window_state",
+                active = self.main_window_active,
+                visibility = ?window.visibility(),
+                "main window state observed"
+            );
             // Keep Trouter user.activity active while the desktop session is open;
             // marking "inactive" on brief window-focus changes causes Trouter to
             // throttle/coalesce realtime pushes while the user works in other apps.
@@ -59,6 +66,15 @@ impl Render for AppRoot {
                     let active = window.is_window_active();
                     if active != this.main_window_active {
                         this.main_window_active = active;
+                        tracing::info!(
+                            target: "superior_teams::window",
+                            event = "main_window_activation_changed",
+                            hovered = window.is_window_hovered(),
+                            page = ?this.page,
+                            active,
+                            visibility = ?window.visibility(),
+                            "main window activation changed"
+                        );
                         if active {
                             Pin::new(&mut this.backend).set_user_activity(true);
                             Pin::new(&mut this.backend).check_realtime_liveness();
@@ -72,6 +88,20 @@ impl Render for AppRoot {
                         cx.notify();
                     }
                 }));
+        }
+        if self.window_visibility_subscription.is_none() {
+            self.window_visibility_subscription = Some(cx.observe_window_visibility(
+                window,
+                |_, visibility, window, _| {
+                    tracing::info!(
+                        target: "superior_teams::window",
+                        event = "main_window_visibility_changed",
+                        visibility = ?visibility,
+                        active = window.is_window_active(),
+                        "main window visibility changed"
+                    );
+                },
+            ));
         }
         let screen = match self.screen {
             WindowScreen::Authentication => div().size_full().into_any_element(),
@@ -366,6 +396,10 @@ impl Render for AppRoot {
         };
         let content = div()
             .size_full()
+            .when(
+                cfg!(target_os = "linux") && self.screen == WindowScreen::Main,
+                |content| content.child(main_window_pointer_observer()),
+            )
             .when(!application_modal_active, |element| {
                 element
                     .on_action(cx.listener(|this, _: &StartNewChat, _, cx| {
@@ -431,6 +465,47 @@ impl Render for AppRoot {
         let content = crate::ui::windowing::clip_client_window_corners(window, content);
         content
     }
+}
+
+// Register before the controls paint. A parent div's capture listener is
+// filtered by its hitbox and misses presses over occluding descendants.
+fn main_window_pointer_observer() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |_, (), window, _| {
+            window.on_mouse_event(|event: &gpui::MouseDownEvent, phase, window, _| {
+                if !phase.capture() || event.button != gpui::MouseButton::Left {
+                    return;
+                }
+                let active = window.is_window_active();
+                tracing::info!(
+                    target: "superior_teams::window",
+                    event = "main_window_pointer_press",
+                    active_before = active,
+                    activation_requested = !active,
+                    visibility = ?window.visibility(),
+                    click_count = event.click_count,
+                    position = ?event.position,
+                );
+                if !active {
+                    window.activate_window();
+                }
+            });
+            window.on_mouse_event(|event: &gpui::MouseUpEvent, phase, window, _| {
+                if phase.capture() && event.button == gpui::MouseButton::Left {
+                    tracing::info!(
+                        target: "superior_teams::window",
+                        event = "main_window_pointer_release",
+                        active = window.is_window_active(),
+                        visibility = ?window.visibility(),
+                        position = ?event.position,
+                    );
+                }
+            });
+        },
+    )
+    .absolute()
+    .size(px(0.))
 }
 
 const ROUNDED_SHELL_CORNER_RADIUS: f32 = 8.;

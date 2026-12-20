@@ -69,6 +69,7 @@ impl PersonSegmentationPort for FakeSegmenter {
         }
         let fmt = &frame.metadata().format;
         Ok(SegmentationMask {
+            is_alpha_matte: false,
             width: fmt.width,
             height: fmt.height,
             timestamp_ns: frame.metadata().timestamp_ns,
@@ -190,7 +191,7 @@ fn video_orchestrator_caches_mask_within_ttl_and_invalidates_on_resize() {
     let last_bg = Arc::new(Mutex::new(None));
 
     let shared = Arc::new(SharedVideoState::default());
-    shared.config.lock().unwrap().background = BackgroundMode::Blur(BlurIntensity::Medium);
+    shared.config.lock().unwrap().background = BackgroundMode::Remove;
 
     let mut orch = VideoPipelineOrchestrator::new(
         Box::new(FakeSegmenter {
@@ -224,6 +225,11 @@ fn video_orchestrator_caches_mask_within_ttl_and_invalidates_on_resize() {
         .unwrap();
     assert_eq!(seg_calls.load(Ordering::SeqCst), 3);
     assert_eq!(comp_calls.load(Ordering::SeqCst), 4);
+    shared.config.lock().unwrap().background = BackgroundMode::Blur(BlurIntensity::High);
+    for ts in [210_000_000, 210_000_000, 100, 101] {
+        orch.process_frame(make_rgba_frame(128, 96, ts)).unwrap();
+    }
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 7);
 }
 
 #[test]

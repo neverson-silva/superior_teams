@@ -38,13 +38,13 @@ do processo. A seleção da cena termina antes da apresentação física.
 
 Na implementação inicial, `meeting_rtc/webrtc_types.rs` importava tipos do
 crate `rtc`, pois o WebRTC.rs 0.21.4 os usa em assinaturas públicas sem
-reexportá-los. O requisito do usuário é que o desktop não declare nem importe
-o núcleo. A revisão de 2026-12-19 aplica um patch local pequeno ao WebRTC.rs:
-reexporta os tipos de codec, feedback, codificação e extensão pela API
-`webrtc::peer_connection`. O desktop remove a dependência direta `rtc`, importa
-os tipos apenas de `webrtc` e elimina o módulo intermediário. O patch não
-altera o driver, estado de protocolo, sockets, timers ou mídia. No grafo Cargo,
-`rtc` continua como dependência interna do pacote `webrtc`.
+reexportá-los. Em 2026-12-19, essa dependência direta foi removida com um fork
+local de `webrtc` que reexportava esses tipos. Essa abordagem foi revertida:
+para o transporte, o desktop usa somente os crates oficiais publicados e
+declara `rtc` diretamente, na mesma versão exata, apenas para os tipos RTP
+exigidos pelas assinaturas públicas de `webrtc`. Transporte e execução do
+protocolo continuam no crate oficial `webrtc`; não há fork nem patch local de
+WebRTC.rs.
 
 A descoberta do relay em `meeting_rtc/teams_turn.rs` usa os componentes
 STUN/TURN sem credenciais no probe. A versão 0.21.4 não segue o erro
@@ -91,10 +91,10 @@ do evento para profiling fica restrita à configuração DEV. Um teste de
 regressão usa o driver real, sem oferta ou gathering, com controle e mídia
 simultaneamente prontos.
 
-A consulta oficial a https://docs.rs/webrtc/latest/webrtc/ retornou 0.21.4.
-O fonte publicado confirma que tipos de codec usados em assinaturas assíncronas
-não eram reexportados. O patch local em `crates/desktop/patches/webrtc`
-reexporta esses tipos na API pública do crate `webrtc`.
+A consulta à documentação e ao fonte oficial de `webrtc` 0.21.4 confirmou que
+os tipos de codec usados nas assinaturas públicas não são reexportados. Para
+evitar modificar o crate externo, a implementação passou a importar esses
+tipos do crate `rtc` oficial, na mesma versão exata.
 
 Auditoria executada com o manifest desktop: `cargo metadata --locked`,
 `cargo tree --workspace -i rtc`, `-i webrtc`, `--duplicates` e `--target all`.
@@ -151,21 +151,21 @@ configuração instrumentada. Essa repetição não aumenta a contagem de testes
 distintos.
 
 
-## Remoção da dependência direta de RTC
+## Remoção do fork local
 
-Para cumprir o requisito de não listar nem importar o crate `rtc` no desktop,
-foi adicionado um patch de API para o pacote `webrtc` 0.21.4 em
-`crates/desktop/patches/webrtc`. A cópia contém o código-fonte publicado do
-WebRTC.rs e seus arquivos de licença; a mudança de código upstream limita-se a
-reexportar os tipos de configuração já usados nas assinaturas públicas. O
-manifest desktop seleciona essa cópia por `[patch.crates-io]`, remove sua
-dependência direta `rtc`, e o código do desktop importa os tipos por
-`webrtc::peer_connection`. O driver e o protocolo continuam implementados pelo
-WebRTC.rs. Remova o patch local quando uma release oficial reexportar esses
-tipos.
+O fork em `crates/desktop/patches/webrtc` existia para acrescentar reexports
+de tipos RTP e evitar uma dependência direta do desktop em `rtc`. Não alterava
+o transporte, mas copiava e selecionava uma implementação externa modificada.
+Foi removido para manter WebRTC.rs sem forks nem patches locais. O desktop
+declara agora `rtc = 0.21.4` como dependência oficial direta para os tipos RTP
+usados ao configurar codecs e encodings. Runtime assíncrono, transporte e
+protocolo continuam usando o `webrtc` 0.21.4 oficial. A validação de compilação
+desta substituição ainda está pendente; a instância do aplicativo não foi
+iniciada nem reiniciada.
 
 
-Validação após remover o import direto:
+Validação histórica da configuração com o patch local (não representa a
+configuração atual):
 
 - A árvore `cargo tree -i rtc` mostra somente `webrtc -> rtc` e
   `superior-teams-desktop -> webrtc`; o metadata também lista apenas `webrtc`

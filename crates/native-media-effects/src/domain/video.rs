@@ -110,9 +110,9 @@ impl ColorAdjustments {
 /// Policy governing mask reuse, temporal smoothing, and fail-closed privacy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MaskPolicy {
-    /// Maximum age of a cached segmentation mask in milliseconds before re-inference.
+    /// Maximum reuse age in ms for replacement backgrounds. Blur always uses the current frame.
     pub max_mask_age_ms: u64,
-    /// Temporal EMA factor in `0.0..=1.0` (`0.0` = no smoothing, `0.7` = strong smoothing).
+    /// Replacement background temporal EMA factor in `0.0..=1.0` (`0.0` = no smoothing, `0.7` = strong smoothing).
     pub temporal_smoothing: f32,
     /// When `true`, if segmentation fails while background hiding is active,
     /// output a solid privacy frame instead of revealing the raw background.

@@ -65,20 +65,77 @@ Unmapped packed YUYV/BGRA DMA-BUF frames are imported and converted by the
 existing Vulkan compute path, then read back at the current CPU effects
 boundary. Unsupported DMA-BUF format/modifier pairs return an explicit error.
 
-On Linux, person segmentation now attempts **OpenVINO NPU → WGPU GPU → Tract
-CPU**. The OpenVINO runtime is loaded dynamically at runtime; a compatible
-OpenVINO installation, NPU plugin, device, and successful model warm-up are
-required before the NPU is selected. WGPU uses the embedded ONNX model and a
-cached GPU execution plan; the adapter must initialize and complete a warm-up
-inference before selection. If either accelerator fails during a frame, the
-same frame is retried by the next tier. The CPU ONNX segmenter is the final
-neural fallback, with the heuristic segmenter reserved for CPU model failure.
+On Linux, the shared person-segmentation pipeline attempts **OpenVINO NPU →
+PP-MattingV2 CUDA → WGPU GPU → Tract CPU** when each backend is available and
+initialized successfully. PP-MattingV2 implements the same
+`PersonSegmentationPort` used by background blur and background replacement.
+The pipeline segments each current camera frame once and gives its mask to the
+selected compositor; inference and composition backends are selected
+independently.
+
+The PP-MattingV2 adapter is compiled by default on Linux x86_64, but its ONNX
+model and CUDA-enabled ONNX Runtime are external runtime assets. Set
+`SUPERIOR_PP_MATTING_MODEL` to the model file and `ORT_DYLIB_PATH` to the
+absolute path of `libonnxruntime.so` before creating the video pipeline. The
+CUDA session disables ONNX Runtime's CPU operator fallback and must initialize
+and complete warm-up inference before selection. It consumes RGB float32
+`NCHW` input normalized to `[-1, 1]`, validates the alpha output, and marks it
+as an alpha matte so the compositor does not reinterpret it as person
+confidence. If the backend is not configured or fails, adaptive selection
+tries the next available backend; a frame-time failure retries that same frame
+on the next configured tier.
+
+The OpenVINO runtime is loaded dynamically; a compatible installation, NPU
+plugin, device and successful warm-up are required before NPU selection. WGPU
+uses the embedded ONNX model and a cached GPU execution plan. The CPU ONNX
+segmenter is the final neural fallback in the Linux SDK pipeline. If it fails,
+the configured failure policy applies.
 
 Linux capability reporting keeps physical discovery separate from segmenter
 selection: a detected `/dev/accel` node or Vulkan GPU is only a candidate. A
 segmenter becomes active only after its own runtime, model, device, and warm-up
-checks succeed. `linux-openvino` and `linux-wgpu-inference` are default Linux
-features and can be disabled independently. The WGPU ONNX dependency raises
-this crate's minimum Rust version to 1.94. These paths still require a Linux
-build and validation on compatible OpenVINO/NPU and Vulkan hardware; runtime
-inference has not been validated on this macOS development host.
+checks succeed. `linux-openvino`, `linux-wgpu-inference` and
+`linux-cuda-matting` are default Linux features and can be disabled
+independently. The WGPU path loads the embedded square ONNX weights with yscv
+and runs a model-specific WGSL plan. PP-MattingV2 assets are not embedded in
+this crate.
+
+## Blur diagnostics on Linux
+
+Debug builds only. Set `SUPERIOR_BLUR_TRACE=1` to report per-frame timings,
+adapters, mask geometry, source timestamps and CPU/GPU transfer sizes on
+stderr. Profiling forces synchronization between GPU stages. It affects timing.
+Live capture never writes images. Optionally sample a traced development PID
+with `SUPERIOR_BLUR_TRACE=1 bash tools/blur-resources.sh PID` (pidstat and
+NVIDIA pmon where supported).
+
+For controlled comparisons, debug builds also accept
+`SUPERIOR_BLUR_DISABLE_JOINT_BILATERAL=1` and
+`SUPERIOR_BLUR_DISABLE_TEMPORAL_MASK=1`. The first bypasses the shared RGB-guided
+mask refiner for CPU and WGPU composition. The second disables the replacement
+mode's temporal EMA. Neither setting affects release builds.
+
+For offline inspection, put numbered PNGs starting at `0.png` in a private
+directory. The H.264 test repeats `3.png` and needs even dimensions. From this
+crate run the following commands with an absolute directory path.
+
+```sh
+export SUPERIOR_BLUR_REPLAY=/path/to/private/frames
+cargo test --test blur_replay replay -- --ignored --nocapture
+SUPERIOR_BLUR_TRACE=1 cargo test --test blur_replay local_h264_roundtrip -- --ignored --nocapture
+```
+
+The replay writes files next to the inputs and replaces previous diagnostic
+outputs. For frame 0 with GPU inference and composition, inspect `0.png`,
+`0-gpu-input.png`, `0-gpu-mask.png` (unscaled sigmoid probabilities
+quantized to 8 bits), `0-gpu-gpu/{refined,overlay,background,foreground}.png`
+and `0-gpu-gpu.png`. The pipeline also saves
+`0-pipeline-{raw,stabilized}-mask.png` and `0-pipeline-output.png` for the
+replacement route. CPU inference uses the names `square` and `landscape`.
+Missing accelerators print their initialization errors. The roundtrip applies
+both blur and image replacement through the encoder processor, writes
+`blur-preview.png` / `blur-decoded.png` and
+`replacement-preview.png` / `replacement-decoded.png`, and does not connect to a
+meeting.
+
+See the [Linux blur audit and validation](linux-background-blur.md).

@@ -175,6 +175,7 @@ fn studio_gpu_blur_has_zero_foreground_halo_bleed_and_replaces_virtual_image_on_
     };
     let frame = VideoFrame::from_cpu(meta, Arc::from(data)).unwrap();
     let mask = SegmentationMask {
+        is_alpha_matte: false,
         width: w,
         height: h,
         timestamp_ns: 1_000_000,
@@ -297,6 +298,7 @@ fn studio_gpu_wide_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
     };
     let frame = VideoFrame::from_cpu(meta, Arc::from(data)).unwrap();
     let mask = SegmentationMask {
+        is_alpha_matte: false,
         width: mw,
         height: mh,
         timestamp_ns: 1_000_000,
@@ -418,6 +420,7 @@ fn gpu_camera_adjustments_auto_framing_brightness_and_soft_focus_execute_on_gpu(
     };
     let frame = VideoFrame::from_cpu(meta, Arc::from(data)).unwrap();
     let mask = SegmentationMask {
+        is_alpha_matte: false,
         width: w,
         height: h,
         timestamp_ns: 1_000_000,

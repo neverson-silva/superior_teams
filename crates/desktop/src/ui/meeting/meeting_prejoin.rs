@@ -559,8 +559,30 @@ impl MeetingPrejoin {
 
         self.devices_discovered = true;
         self.camera_devices = cameras;
-        self.microphone_devices = microphones;
-        self.speaker_devices = speakers;
+        if !microphones.is_empty() && !microphones.iter().any(|d| d.id == "default-microphone") {
+            let mut with_default = Vec::with_capacity(microphones.len() + 1);
+            with_default.push(MediaDevice {
+                id: "default-microphone".into(),
+                description: tr(self.locale, "meeting.defaultMicrophone", "Microfone padrão")
+                    .to_string(),
+            });
+            with_default.extend(microphones);
+            self.microphone_devices = with_default;
+        } else {
+            self.microphone_devices = microphones;
+        }
+        if !speakers.is_empty() && !speakers.iter().any(|d| d.id == "default-speaker") {
+            let mut with_default = Vec::with_capacity(speakers.len() + 1);
+            with_default.push(MediaDevice {
+                id: "default-speaker".into(),
+                description: tr(self.locale, "meeting.defaultSpeaker", "Alto-falante padrão")
+                    .to_string(),
+            });
+            with_default.extend(speakers);
+            self.speaker_devices = with_default;
+        } else {
+            self.speaker_devices = speakers;
+        }
 
         let camera_still_present = prev_camera_id
             .as_deref()
@@ -1689,36 +1711,11 @@ impl Render for MeetingPrejoin {
                 "Conectando à câmera…",
             ),
             CameraPreviewState::Ready => camera_name.clone().into(),
-            CameraPreviewState::Error => {
-                if self.camera_issue == "camera_permission_denied"
-                    || self
-                        .camera_issue
-                        .contains("camera access is not authorized")
-                {
-                    tr(
-                        self.locale,
-                        "meeting.cameraPermission",
-                        "O acesso à câmera foi negado. Confira as permissões do sistema e tente novamente.",
-                    )
-                } else if matches!(
-                    self.camera_issue.as_str(),
-                    "camera_permission_request_timeout" | "camera_permission_request_failed"
-                ) {
-                    tr(
-                        self.locale,
-                        "meeting.cameraStartFailed",
-                        "Não foi possível iniciar a câmera. Confira a permissão do app nas configurações do sistema.",
-                    )
-                } else if self.camera_issue.is_empty() {
-                    tr(
-                        self.locale,
-                        "meeting.cameraPermissionIssue",
-                        "Não foi possível acessar a câmera.",
-                    )
-                } else {
-                    self.camera_issue.clone().into()
-                }
-            }
+            CameraPreviewState::Error => crate::ui::shared::localized_camera_preview_issue(
+                self.locale,
+                preview_status,
+                &self.camera_issue,
+            ),
         };
         let retry_action = (self.camera_state == CameraPreviewState::Error).then(|| {
             div()

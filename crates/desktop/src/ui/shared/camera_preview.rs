@@ -33,11 +33,16 @@ impl CameraPreviewStatus {
                 } else if normalized.contains("busy")
                     || normalized.contains("in use")
                     || normalized.contains("occupied")
+                    || normalized.contains("sharing violation")
+                    || normalized.contains("0x800700aa")
+                    || normalized.contains("0x80070020")
                 {
                     Self::DeviceBusy
                 } else if normalized.contains("not found")
                     || normalized.contains("unavailable")
                     || normalized.contains("no camera")
+                    || normalized.contains("no available camera")
+                    || normalized.contains("disconnected")
                 {
                     Self::DeviceUnavailable
                 } else {
@@ -62,7 +67,7 @@ impl CameraPreviewStatus {
 pub fn localized_camera_preview_issue(
     locale: Locale,
     status: CameraPreviewStatus,
-    raw_issue: &str,
+    _raw_issue: &str,
 ) -> SharedString {
     match status {
         CameraPreviewStatus::PermissionDenied => tr(
@@ -80,20 +85,11 @@ pub fn localized_camera_preview_issue(
             "settings.devices.previewBusy",
             "A câmera está sendo usada por outro aplicativo.",
         ),
-        CameraPreviewStatus::Failed => {
-            if matches!(
-                raw_issue,
-                "camera_permission_request_timeout" | "camera_permission_request_failed" | ""
-            ) {
-                tr(
-                    locale,
-                    "settings.devices.previewFailed",
-                    "Não foi possível iniciar a prévia da câmera.",
-                )
-            } else {
-                raw_issue.to_owned().into()
-            }
-        }
+        CameraPreviewStatus::Failed => tr(
+            locale,
+            "settings.devices.previewFailed",
+            "Não foi possível iniciar a prévia da câmera.",
+        ),
         CameraPreviewStatus::Inactive => tr(
             locale,
             "settings.devices.previewPlaceholder",

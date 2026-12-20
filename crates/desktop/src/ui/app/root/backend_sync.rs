@@ -811,6 +811,7 @@ impl AppRoot {
             head_us,
             ..
         } = catalog_sync;
+        self.handle_notification_reply_results(&message_send_updates, cx);
         let messages_changed = arc_str_changed(&state.messages_json, &self.last_messages_json)
             || state.selected_chat_id != self.last_messages_selected_chat_id;
         let media_changed =

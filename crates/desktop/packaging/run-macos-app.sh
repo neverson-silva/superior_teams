@@ -54,7 +54,6 @@ open_env_args=(
 for var_name in \
     SUPERIOR_TEAMS_PROFILING \
     SUPERIOR_TEAMS_PROFILE_LOG \
-    SUPERIOR_TEAMS_GPU_TRACE_PATH \
     SUPERIOR_TEAMS_PROFILE_INTERVAL_MS \
     SUPERIOR_TEAMS_PROFILE_SPANS; do
     eval "var_value=\${$var_name:-}"

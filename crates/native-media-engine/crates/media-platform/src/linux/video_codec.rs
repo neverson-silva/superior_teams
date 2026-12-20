@@ -735,6 +735,9 @@ impl VideoEncoderPort for super::super::NativePlatformAdapters {
         }
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), encoder_config)
             .map_err(|error| LinuxVideoEncoderError::OpenH264(error.to_string()))?;
+        if let Some(reason) = hardware_fallback_reason.as_deref() {
+            eprintln!("[linux-video-encoder] using OpenH264 fallback: {reason}");
+        }
         Ok(LinuxVideoEncoder {
             encoder: Some(encoder),
             hardware_encoder: None,
@@ -1022,6 +1025,9 @@ impl LinuxVideoEncoder {
                 self.hardware_fallback_reason = Some(format!(
                     "hardware encoder failed before producing output; switched to OpenH264: {error}"
                 ));
+                eprintln!(
+                    "[linux-video-encoder] hardware encoder failed before producing output; switched to OpenH264: {error}"
+                );
                 self.backend = LinuxVideoCodecBackend::OpenH264Software;
                 self.frames_dropped = self.frames_dropped.saturating_add(self.frames_submitted);
                 self.encoder = Some(
@@ -1712,37 +1718,51 @@ fn convert_to_i420(
             let src = view.planes[0];
             let stride = view.strides[0];
             let bgra = format.pixel_format == PixelFormat::Bgra8;
-            for row in 0..height {
-                for col in 0..width {
-                    let p = row * stride + col * 4;
-                    let (r, g, b) = if bgra {
-                        (src[p + 2], src[p + 1], src[p])
-                    } else {
-                        (src[p], src[p + 1], src[p + 2])
-                    };
-                    y_out[row * width + col] = rgb_to_yuv(r, g, b).0;
-                }
-            }
+            let chroma_width = width / 2;
             for row in (0..height).step_by(2) {
-                for col in (0..width).step_by(2) {
-                    let mut u_sum = 0_i32;
-                    let mut v_sum = 0_i32;
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            let p = (row + dy) * stride + (col + dx) * 4;
-                            let (r, g, b) = if bgra {
-                                (src[p + 2], src[p + 1], src[p])
-                            } else {
-                                (src[p], src[p + 1], src[p + 2])
-                            };
-                            let (_, u, v) = rgb_to_yuv(r, g, b);
-                            u_sum += i32::from(u);
-                            v_sum += i32::from(v);
-                        }
-                    }
-                    let out = (row / 2) * (width / 2) + col / 2;
-                    u_out[out] = ((u_sum + 2) / 4) as u8;
-                    v_out[out] = ((v_sum + 2) / 4) as u8;
+                let row0 = &src[row * stride..row * stride + width * 4];
+                let row1 = &src[(row + 1) * stride..(row + 1) * stride + width * 4];
+                let (y_row0, y_row1) = y_out[row * width..(row + 2) * width].split_at_mut(width);
+                let out_chroma_row = (row / 2) * chroma_width;
+                for col_pair in 0..chroma_width {
+                    let col = col_pair * 2;
+                    let p0 = col * 4;
+                    let p1 = p0 + 4;
+                    let (r00, g00, b00) = if bgra {
+                        (row0[p0 + 2], row0[p0 + 1], row0[p0])
+                    } else {
+                        (row0[p0], row0[p0 + 1], row0[p0 + 2])
+                    };
+                    let (r01, g01, b01) = if bgra {
+                        (row0[p1 + 2], row0[p1 + 1], row0[p1])
+                    } else {
+                        (row0[p1], row0[p1 + 1], row0[p1 + 2])
+                    };
+                    let (r10, g10, b10) = if bgra {
+                        (row1[p0 + 2], row1[p0 + 1], row1[p0])
+                    } else {
+                        (row1[p0], row1[p0 + 1], row1[p0 + 2])
+                    };
+                    let (r11, g11, b11) = if bgra {
+                        (row1[p1 + 2], row1[p1 + 1], row1[p1])
+                    } else {
+                        (row1[p1], row1[p1 + 1], row1[p1 + 2])
+                    };
+                    let (y00, u00, v00) = rgb_to_yuv(r00, g00, b00);
+                    let (y01, u01, v01) = rgb_to_yuv(r01, g01, b01);
+                    let (y10, u10, v10) = rgb_to_yuv(r10, g10, b10);
+                    let (y11, u11, v11) = rgb_to_yuv(r11, g11, b11);
+                    y_row0[col] = y00;
+                    y_row0[col + 1] = y01;
+                    y_row1[col] = y10;
+                    y_row1[col + 1] = y11;
+                    let out = out_chroma_row + col_pair;
+                    u_out[out] =
+                        ((i32::from(u00) + i32::from(u01) + i32::from(u10) + i32::from(u11) + 2)
+                            / 4) as u8;
+                    v_out[out] =
+                        ((i32::from(v00) + i32::from(v01) + i32::from(v10) + i32::from(v11) + 2)
+                            / 4) as u8;
                 }
             }
             width * 4 * height
@@ -1915,8 +1935,8 @@ fn openh264_encoder_config(
     Ok(EncoderConfig::new()
         .bitrate(BitRate::from_bps(config.target_bitrate_bps))
         .max_frame_rate(FrameRate::from_hz(fps))
-        // Preserve bitrate control; rate-control skips are tracked separately
-        // from frames dropped by the engine's bounded packet queue.
+        // OpenH264 requires skip_frames(true) for RC_BITRATE_MODE to enforce
+        // target bitrate; otherwise it logs a warning and disables rate control.
         .skip_frames(true)
         .profile(profile)
         .intra_frame_period(IntraFramePeriod::from_num_frames(config.keyframe_interval)))

@@ -4,6 +4,7 @@
 //! or inference runtimes.
 
 pub mod audio;
+pub mod capabilities;
 pub mod compute;
 pub mod errors;
 pub mod policies;

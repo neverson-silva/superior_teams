@@ -127,6 +127,12 @@ pub fn build_coordinator() -> Arc<EffectsCoordinator> {
     Arc::new(EffectsCoordinator::new(Arc::new(HostHardwareProbe)))
 }
 
+/// Resolves per-operation hardware capabilities across all available devices.
+#[cfg(target_os = "linux")]
+pub fn resolve_hardware_capabilities() -> crate::domain::capabilities::HardwareCapabilityPlan {
+    crate::adapters::outbound::platform::linux_resolver::resolve_linux_hardware_capabilities()
+}
+
 pub fn build_audio_dsp() -> Box<dyn AudioDspPort> {
     Box::new(SonoraAudioDspAdapter::new())
 }
@@ -143,7 +149,7 @@ pub fn build_segmenter(caps: &CapabilityReport) -> Box<dyn PersonSegmentationPor
 
 /// Selects and initializes the person segmenter according to domain compute
 /// policy (`WorkloadKind::VideoAiSegmentation`), including Linux's OpenVINO NPU
-/// -> WGPU GPU -> Tract CPU fallback chain.
+/// -> CUDA/WGPU GPU -> Tract CPU fallback chain.
 pub fn build_segmenter_with_policy(
     caps: &CapabilityReport,
     preference: ComputePreference,
@@ -211,6 +217,15 @@ fn build_linux_segmenter_with_policy(
     quality: QualityProfile,
     fallback_enabled: bool,
 ) -> Result<Box<dyn PersonSegmentationPort>, EffectsError> {
+    let candidates = candidates
+        .iter()
+        .copied()
+        .filter(|backend| {
+            *backend != HardwareBackend::Cuda
+                || (std::env::var_os("SUPERIOR_PP_MATTING_MODEL").is_some()
+                    && std::env::var_os("ORT_DYLIB_PATH").is_some())
+        })
+        .collect::<Vec<_>>();
     if let ComputePreference::Require(required) = preference {
         if !candidates.contains(&required) {
             return Err(EffectsError::BackendUnavailable(format!(
@@ -244,16 +259,7 @@ fn build_linux_segmenter_with_policy(
 
     let active = match active {
         Some(active) => active,
-        None if fallback_enabled => match TractNeuralSegmenter::with_quality(quality) {
-            Ok(mut segmenter) => {
-                segmenter.set_quality(quality);
-                Box::new(segmenter) as Box<dyn PersonSegmentationPort>
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "CPU ONNX segmenter unavailable; using emergency heuristic");
-                Box::new(CpuHeuristicSegmenter)
-            }
-        },
+        None if fallback_enabled => Box::new(TractNeuralSegmenter::with_quality(quality)?),
         None => {
             if let ComputePreference::Require(required) = preference {
                 return Err(EffectsError::BackendUnavailable(format!(
@@ -311,7 +317,6 @@ fn build_linux_segmenter_with_policy(
             }));
         }
     }
-    factories.push_back(Box::new(|| Ok(Box::new(CpuHeuristicSegmenter))));
 
     Ok(Box::new(RuntimeFallbackSegmenter::new(
         active, factories, quality,
@@ -342,6 +347,11 @@ fn build_linux_segmenter_inner(
         #[cfg(feature = "linux-openvino")]
         HardwareBackend::OpenVinoNpu => {
             crate::adapters::outbound::video::openvino_segmentation::OpenVinoNpuSegmenter::try_new()
+                .map(|segmenter| Box::new(segmenter) as Box<dyn PersonSegmentationPort>)
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "linux-cuda-matting"))]
+        HardwareBackend::Cuda => {
+            crate::adapters::outbound::video::cuda_matting::CudaPortraitMatting::try_new()
                 .map(|segmenter| Box::new(segmenter) as Box<dyn PersonSegmentationPort>)
         }
         #[cfg(feature = "linux-wgpu-inference")]
@@ -376,7 +386,16 @@ pub fn build_compositor_with_policy(
     for backend in candidates {
         match backend {
             HardwareBackend::Metal | HardwareBackend::Wgpu => {
-                let comp = WgpuVideoCompositor::new();
+                let Ok(comp) =
+                    catch_unwind(|| WgpuVideoCompositor::with_device_fallback(fallback_enabled))
+                else {
+                    if !fallback_enabled {
+                        return Err(EffectsError::BackendInitializationFailed(
+                            "GPU compositor initialization failed".into(),
+                        ));
+                    }
+                    continue;
+                };
                 if matches!(
                     comp.backend(),
                     HardwareBackend::Metal | HardwareBackend::Wgpu
@@ -400,7 +419,7 @@ pub fn build_compositor_with_policy(
     }
 
     if fallback_enabled {
-        Ok(Box::new(WgpuVideoCompositor::new()))
+        Ok(Box::new(CpuVideoCompositor::new()))
     } else {
         Err(EffectsError::BackendUnavailable(
             "no eligible video compositor backend available".to_owned(),

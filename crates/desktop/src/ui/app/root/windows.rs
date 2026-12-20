@@ -12,11 +12,7 @@ pub(super) enum WindowOpenKey {
 impl WindowOpenKey {
     #[cfg(target_os = "linux")]
     fn follows_titlebar_preference(&self) -> bool {
-        matches!(
-            self,
-            Self::Role(WindowRole::Main | WindowRole::MeetingPrejoin | WindowRole::LiveMeeting)
-                | Self::DetachedChat(_)
-        )
+        matches!(self, Self::Role(WindowRole::Main) | Self::DetachedChat(_))
     }
 }
 
@@ -403,6 +399,7 @@ impl AppRoot {
 
     pub(super) fn minimize_main_window(&mut self, cx: &mut Context<Self>) {
         if let Some(window) = self.main_window {
+            tracing::info!(target: "superior_teams::window", event = "main_window_minimize_requested");
             let _ = window.update(cx, |_, window, _| window.minimize_window());
         }
     }
@@ -416,7 +413,10 @@ impl AppRoot {
         self.active_meeting_toast = Some(reminder);
 
         let role = WindowRole::MeetingToast;
-        let position = crate::ui::windowing::notification_placement::system_notification_position();
+        let position = crate::ui::windowing::notification_policy::resolve_system_position(
+            cx.compositor_name(),
+        )
+        .position;
         let display = cx
             .displays()
             .into_iter()
@@ -428,7 +428,17 @@ impl AppRoot {
             .map(|display| display.visible_bounds())
             .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))));
         let dimensions = size(px(328.), px(238.));
-        let bounds = position.window_bounds(visible, dimensions, px(16.));
+        // Meeting reminders still have their own actionable surface. Keep a
+        // conservative corner for this surface when the desktop policy is
+        // system-managed; ordinary message notifications use the native OS
+        // backend in that case.
+        let bounds = position
+            .window_bounds(visible, dimensions, px(16.))
+            .or_else(|| {
+                crate::ui::windowing::notification_policy::NotificationPosition::BottomRight
+                    .window_bounds(visible, dimensions, px(16.))
+            })
+            .expect("BottomRight is a fixed notification position");
         let mut popup_options = WindowOptions {
             display_id,
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -451,52 +461,36 @@ impl AppRoot {
         let (options, fallback_options) = {
             use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 
-            if cx.compositor_name() == "Wayland" {
+            if crate::ui::windowing::notification_policy::compositor_uses_wayland(
+                cx.compositor_name(),
+            ) {
                 let mut anchor = Anchor::empty();
-                match position.horizontal {
-                    crate::ui::windowing::notification_placement::NotificationHorizontal::Left => {
-                        anchor |= Anchor::LEFT;
-                    }
-                    crate::ui::windowing::notification_placement::NotificationHorizontal::Right => {
-                        anchor |= Anchor::RIGHT;
-                    }
-                    crate::ui::windowing::notification_placement::NotificationHorizontal::Center => {}
+                let (top, right, bottom, left) = position
+                    .layer_shell_edges()
+                    .unwrap_or((false, false, false, false));
+                if top {
+                    anchor |= Anchor::TOP;
                 }
-                match position.vertical {
-                    crate::ui::windowing::notification_placement::NotificationVertical::Top => {
-                        anchor |= Anchor::TOP;
-                    }
-                    crate::ui::windowing::notification_placement::NotificationVertical::Bottom => {
-                        anchor |= Anchor::BOTTOM;
-                    }
+                if right {
+                    anchor |= Anchor::RIGHT;
+                }
+                if bottom {
+                    anchor |= Anchor::BOTTOM;
+                }
+                if left {
+                    anchor |= Anchor::LEFT;
                 }
                 let zero = px(0.);
                 let edge = px(16.);
                 let margins = (
-                    if position.vertical
-                        == crate::ui::windowing::notification_placement::NotificationVertical::Top
-                    {
+                    if top { edge } else { zero },
+                    if right && !position.is_horizontally_centered() {
                         edge
                     } else {
                         zero
                     },
-                    if position.horizontal
-                        == crate::ui::windowing::notification_placement::NotificationHorizontal::Right
-                    {
-                        edge
-                    } else {
-                        zero
-                    },
-                    if position.vertical
-                        == crate::ui::windowing::notification_placement::NotificationVertical::Bottom
-                    {
-                        edge
-                    } else {
-                        zero
-                    },
-                    if position.horizontal
-                        == crate::ui::windowing::notification_placement::NotificationHorizontal::Left
-                    {
+                    if bottom { edge } else { zero },
+                    if left && !position.is_horizontally_centered() {
                         edge
                     } else {
                         zero
@@ -780,6 +774,7 @@ impl AppRoot {
                         .update(cx, |root, _| root.application_modal_role().is_none())
                         .unwrap_or(false);
                     if can_minimize {
+                        tracing::info!(target: "superior_teams::window", event = "main_window_minimize_on_close");
                         window.minimize_window();
                     }
                     // Keep the native window and GPUI root alive so the tray

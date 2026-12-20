@@ -17,7 +17,7 @@ use crate::application::ports::outbound::{PersonSegmentationPort, SegmentationMa
 use crate::domain::compute::{HardwareBackend, QualityProfile};
 use crate::domain::errors::EffectsError;
 
-const VARIANT: SelfieModelVariant = SelfieModelVariant::Landscape;
+const VARIANT: SelfieModelVariant = SelfieModelVariant::Square;
 
 /// OpenVINO-backed segmentation session pinned to the Intel NPU plugin.
 pub struct OpenVinoNpuSegmenter {
@@ -121,7 +121,7 @@ impl OpenVinoNpuSegmenter {
                 != expected_output_len
         {
             return Err(EffectsError::ModelIncompatible(
-                "OpenVINO NPU model tensor dimensions do not match the embedded landscape model"
+                "OpenVINO NPU model tensor dimensions do not match the embedded square model"
                     .to_owned(),
             ));
         }

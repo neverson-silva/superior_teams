@@ -62,6 +62,12 @@ pub struct VideoPipelineOrchestrator {
     cached_mask: Option<SegmentationMask>,
     cached_frame_dims: Option<(u32, u32)>,
     adaptive_quality: AdaptiveQualityController,
+    #[cfg(debug_assertions)]
+    previous: Option<(u64, u64, Instant, Instant)>,
+    #[cfg(debug_assertions)]
+    debug_raw_mask: Option<SegmentationMask>,
+    #[cfg(debug_assertions)]
+    debug_stabilized_mask: Option<SegmentationMask>,
 }
 
 impl VideoPipelineOrchestrator {
@@ -79,7 +85,23 @@ impl VideoPipelineOrchestrator {
             cached_mask: None,
             cached_frame_dims: None,
             adaptive_quality,
+            #[cfg(debug_assertions)]
+            previous: None,
+            #[cfg(debug_assertions)]
+            debug_raw_mask: None,
+            #[cfg(debug_assertions)]
+            debug_stabilized_mask: None,
         }
+    }
+
+    /// Returns the latest probability mask before and after temporal smoothing.
+    /// Available only in development builds for offline diagnostic capture.
+    #[cfg(debug_assertions)]
+    pub fn debug_last_masks(&self) -> Option<(&SegmentationMask, &SegmentationMask)> {
+        Some((
+            self.debug_raw_mask.as_ref()?,
+            self.debug_stabilized_mask.as_ref()?,
+        ))
     }
 
     pub fn is_passthrough(&self) -> bool {
@@ -92,6 +114,11 @@ impl VideoPipelineOrchestrator {
 
     pub fn process_frame(&mut self, frame: VideoFrame) -> Result<VideoFrame, EffectsError> {
         let start = Instant::now();
+        #[cfg(debug_assertions)]
+        {
+            self.debug_raw_mask = None;
+            self.debug_stabilized_mask = None;
+        }
         let config = self
             .shared
             .config
@@ -102,6 +129,11 @@ impl VideoPipelineOrchestrator {
         if config.is_bypass() {
             self.cached_mask = None;
             self.cached_frame_dims = None;
+            #[cfg(debug_assertions)]
+            {
+                self.debug_raw_mask = None;
+                self.debug_stabilized_mask = None;
+            }
             if let Ok(mut status) = self.shared.status.lock() {
                 *status = EffectStatus::Disabled;
             }
@@ -125,7 +157,16 @@ impl VideoPipelineOrchestrator {
         };
 
         let mask = if config.requires_segmentation() {
-            self.segmenter.set_quality(active_quality);
+            // Keep the square model stable across automatic quality changes.
+            self.segmenter.set_quality(
+                if configured_quality == QualityProfile::Auto
+                    && matches!(config.background, BackgroundMode::Blur(_))
+                {
+                    QualityProfile::High
+                } else {
+                    active_quality
+                },
+            );
             match self.obtain_mask(&frame, &config) {
                 Ok(mask) => Some(mask),
                 Err(err) => {
@@ -143,6 +184,7 @@ impl VideoPipelineOrchestrator {
                             b: 22,
                         };
                         let zero_mask = SegmentationMask {
+                            is_alpha_matte: false,
                             width: frame.metadata().format.width,
                             height: frame.metadata().format.height,
                             timestamp_ns: frame.metadata().timestamp_ns,
@@ -183,7 +225,14 @@ impl VideoPipelineOrchestrator {
             self.cached_mask = None;
             None
         };
+        #[cfg(debug_assertions)]
+        if mask.is_none() {
+            self.debug_raw_mask = None;
+            self.debug_stabilized_mask = None;
+        }
 
+        #[cfg(debug_assertions)]
+        let inferred = Instant::now();
         let result = self.compositor.compose(frame, mask.as_ref(), &config);
         let elapsed_us = start.elapsed().as_micros() as u64;
 
@@ -211,6 +260,41 @@ impl VideoPipelineOrchestrator {
                     m.frames_processed += 1;
                     m.last_process_us = elapsed_us;
                     m.quality_level = quality;
+                }
+                #[cfg(debug_assertions)]
+                if crate::blur_trace()
+                    && matches!(config.background, BackgroundMode::Blur(_))
+                    && let Some(mask) = mask.as_ref()
+                {
+                    let meta = out_frame.metadata();
+                    let now = Instant::now();
+                    let seq = meta.sequence;
+                    let ts = meta.timestamp_ns;
+                    eprintln!(
+                        "blur seq={seq} size={}x{} inference={:?} mask={}x{} age_ns={} infer_us={} compositor={:?} compose_us={} effects_us={elapsed_us}",
+                        meta.format.width,
+                        meta.format.height,
+                        self.segmenter.backend(),
+                        mask.width,
+                        mask.height,
+                        ts.saturating_sub(mask.timestamp_ns),
+                        inferred.duration_since(start).as_micros(),
+                        self.compositor.backend(),
+                        now.duration_since(inferred).as_micros()
+                    );
+                    if let Some((old, stamp, run, end)) =
+                        self.previous.replace((seq, ts, inferred, now))
+                        && ts > stamp
+                        && seq > old
+                    {
+                        eprintln!(
+                            "blur source_timestamp_fps={:.2} sequence_gaps={} inference_fps={:.2} composition_fps={:.2}",
+                            (seq - old) as f64 * 1e9 / (ts - stamp) as f64,
+                            seq - old - 1,
+                            1. / inferred.duration_since(run).as_secs_f64(),
+                            1. / now.duration_since(end).as_secs_f64()
+                        );
+                    }
                 }
                 Ok(out_frame)
             }
@@ -254,6 +338,12 @@ impl VideoPipelineOrchestrator {
     pub fn reset(&mut self) {
         self.cached_mask = None;
         self.cached_frame_dims = None;
+        #[cfg(debug_assertions)]
+        {
+            self.previous = None;
+            self.debug_raw_mask = None;
+            self.debug_stabilized_mask = None;
+        }
         self.segmenter.reset();
         self.compositor.reset();
     }
@@ -287,9 +377,23 @@ impl VideoPipelineOrchestrator {
         let height = meta.format.height;
         let max_age_ns = config.mask_policy.max_mask_age_ms.saturating_mul(1_000_000);
 
-        if let (Some(cached), Some((cw, ch))) = (&self.cached_mask, self.cached_frame_dims) {
+        // Blur never reuses a silhouette, even on repeated or regressing camera clocks.
+        let blur = matches!(config.background, BackgroundMode::Blur(_));
+        if !blur
+            && max_age_ns > 0
+            && let (Some(cached), Some((cw, ch))) = (&self.cached_mask, self.cached_frame_dims)
+        {
             let age_ns = meta.timestamp_ns.saturating_sub(cached.timestamp_ns);
-            if cw == width && ch == height && age_ns <= max_age_ns {
+            if cw == width
+                && ch == height
+                && meta.timestamp_ns > cached.timestamp_ns
+                && age_ns <= max_age_ns
+            {
+                #[cfg(debug_assertions)]
+                {
+                    self.debug_raw_mask = Some(cached.clone());
+                    self.debug_stabilized_mask = Some(cached.clone());
+                }
                 if let Ok(mut m) = self.shared.metrics.lock() {
                     m.mask_cache_hits += 1;
                 }
@@ -300,11 +404,24 @@ impl VideoPipelineOrchestrator {
         let mut fresh = self.segmenter.segment(frame)?;
         fresh.validate()?;
 
-        if let Some(prev) = &self.cached_mask
+        #[cfg(debug_assertions)]
+        let raw_fresh = fresh.clone();
+
+        if fresh.timestamp_ns != meta.timestamp_ns {
+            return Err(EffectsError::InferenceFailed(
+                "mask timestamp differs from input".into(),
+            ));
+        }
+        if !blur
+            && let Some(prev) = &self.cached_mask
+            && meta.timestamp_ns > prev.timestamp_ns
             && self.cached_frame_dims == Some((width, height))
+            && !fresh.is_alpha_matte
+            && !prev.is_alpha_matte
             && prev.width == fresh.width
             && prev.height == fresh.height
             && config.mask_policy.temporal_smoothing > 0.0
+            && !crate::blur_disable_temporal_mask()
         {
             // Motion-adaptive temporal EMA: stabilizes subtle jitter on hair
             // and shoulders while reacting immediately to fast head/hand motion
@@ -326,8 +443,13 @@ impl VideoPipelineOrchestrator {
         if let Ok(mut m) = self.shared.metrics.lock() {
             m.segmentation_runs += 1;
         }
-        self.cached_mask = Some(fresh.clone());
+        self.cached_mask = (!blur && !fresh.is_alpha_matte).then(|| fresh.clone());
         self.cached_frame_dims = Some((width, height));
+        #[cfg(debug_assertions)]
+        {
+            self.debug_raw_mask = Some(raw_fresh);
+            self.debug_stabilized_mask = Some(fresh.clone());
+        }
         Ok(fresh)
     }
 }

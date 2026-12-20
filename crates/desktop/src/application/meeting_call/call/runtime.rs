@@ -171,14 +171,57 @@ impl MeetingCall {
                     continue;
                 }
                 let age = sample.timestamp.elapsed();
-                if age > OUTBOUND_CAMERA_DEADLINE {
+                #[cfg(target_os = "linux")]
+                let sample_expired = !sample.keyframe && age > OUTBOUND_CAMERA_DEADLINE;
+                #[cfg(not(target_os = "linux"))]
+                let sample_expired = age > OUTBOUND_CAMERA_DEADLINE;
+                let mut report_latency_window =
+                    |expired_samples: &mut u64,
+                     #[cfg(feature = "dev-profiling")] capture_to_write_samples: &mut VideoLatencySamples,
+                     #[cfg(feature = "dev-profiling")] track_write_samples: &mut VideoLatencySamples| {
+                        if latency_window_started_at.elapsed() >= Duration::from_secs(5) {
+                            #[cfg(feature = "dev-profiling")]
+                            if trace_video_latency {
+                                let queue_drops =
+                                    camera_writer_queue_drop_count.swap(0, Ordering::Relaxed);
+                                crate::startup_trace::meeting_event(
+                                    "meeting_video_latency_window",
+                                    crate::startup_trace::generation(),
+                                    "outgoing-camera",
+                                    &format!(
+                                        "stage=capture_to_track_write capture_to_write=[{}] track_write=[{}] queue_full_drops={queue_drops} expired_samples={}",
+                                        capture_to_write_samples.summary(),
+                                        track_write_samples.summary(),
+                                        *expired_samples,
+                                    ),
+                                );
+                            }
+                            *expired_samples = 0;
+                            latency_window_started_at = StdInstant::now();
+                        }
+                    };
+                if sample_expired {
                     expired_samples = expired_samples.saturating_add(1);
                     waiting_for_idr_generation = Some(sample.generation);
                     writer_needs_keyframe.store(sample.generation, Ordering::Release);
+                    report_latency_window(
+                        &mut expired_samples,
+                        #[cfg(feature = "dev-profiling")]
+                        &mut capture_to_write_samples,
+                        #[cfg(feature = "dev-profiling")]
+                        &mut track_write_samples,
+                    );
                     continue;
                 }
                 if waiting_for_idr_generation == Some(sample.generation) && !sample.keyframe {
                     writer_needs_keyframe.store(sample.generation, Ordering::Release);
+                    report_latency_window(
+                        &mut expired_samples,
+                        #[cfg(feature = "dev-profiling")]
+                        &mut capture_to_write_samples,
+                        #[cfg(feature = "dev-profiling")]
+                        &mut track_write_samples,
+                    );
                     continue;
                 }
                 if sample.keyframe {
@@ -213,24 +256,13 @@ impl MeetingCall {
                         }
                     }
                 }
-                if latency_window_started_at.elapsed() >= Duration::from_secs(5) {
+                report_latency_window(
+                    &mut expired_samples,
                     #[cfg(feature = "dev-profiling")]
-                    if trace_video_latency {
-                        let queue_drops = camera_writer_queue_drop_count.swap(0, Ordering::Relaxed);
-                        crate::startup_trace::meeting_event(
-                            "meeting_video_latency_window",
-                            crate::startup_trace::generation(),
-                            "outgoing-camera",
-                            &format!(
-                                "stage=capture_to_track_write capture_to_write=[{}] track_write=[{}] queue_full_drops={queue_drops} expired_samples={expired_samples}",
-                                capture_to_write_samples.summary(),
-                                track_write_samples.summary(),
-                            ),
-                        );
-                    }
-                    expired_samples = 0;
-                    latency_window_started_at = StdInstant::now();
-                }
+                    &mut capture_to_write_samples,
+                    #[cfg(feature = "dev-profiling")]
+                    &mut track_write_samples,
+                );
             }
         });
         let mut camera_worker: Option<LocalVideoWorker> = None;
@@ -633,19 +665,36 @@ impl MeetingCall {
                                     media_control_tx.clone(),
                                 );
                             }
+                            #[cfg(target_os = "linux")]
+                            let failure_detail = format!(
+                                "kind=microphone stage=capture_runtime error_class={} detail={} detail_hash={}",
+                                meeting_media_error_class(&error),
+                                meeting_media_trace_detail(&error),
+                                crate::startup_trace::short_hash(&error)
+                            );
+                            #[cfg(not(target_os = "linux"))]
+                            let failure_detail = format!(
+                                "kind=microphone stage=capture_runtime error_class={} detail_hash={}",
+                                meeting_media_error_class(&error),
+                                crate::startup_trace::short_hash(&error)
+                            );
                             crate::startup_trace::meeting_event(
                                 "meeting_media_failure",
                                 crate::startup_trace::generation(),
                                 "meeting-call",
-                                &format!(
-                                    "kind=microphone stage=capture_runtime error_class={} detail_hash={}",
-                                    meeting_media_error_class(&error),
-                                    crate::startup_trace::short_hash(&error)
-                                ),
+                                &failure_detail,
                             );
+                            #[cfg(target_os = "linux")]
+                            let issue_code = if meeting_media_error_class(&error) == "permission" {
+                                "meeting_microphone"
+                            } else {
+                                "meeting_microphone_device"
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let issue_code = "meeting_request";
                             let _ = updates.send(MeetingCallUpdate {
                                 kind: "issue".into(),
-                                data: json!({"code":"meeting_request","detail":error}),
+                                data: json!({"code":issue_code,"detail":error}),
                             });
                         }
                         Some(VoiceIoEvent::PlaybackIssue(error)) => {
@@ -945,6 +994,44 @@ impl MeetingCall {
                                     media_effects.clone(),
                                     media_control_tx.clone(),
                                 );
+                                // Linux can enter the call with the camera already
+                                // selected. Starting capture alone leaves the RTP
+                                // gate closed forever; negotiate the send direction
+                                // at the same time as the initial capture.
+                                #[cfg(target_os = "linux")]
+                                match self.camera_direction_request(true) {
+                                    Ok((url, body, mid, request_id)) => {
+                                        crate::startup_trace::meeting_event(
+                                            "meeting_media_stage",
+                                            crate::startup_trace::generation(),
+                                            "meeting-call",
+                                            "kind=camera stage=initial_publish_request outcome=started",
+                                        );
+                                        spawn_camera_direction_request(
+                                            revision,
+                                            generation,
+                                            true,
+                                            request_id,
+                                            mid,
+                                            self.auth.clone(),
+                                            url,
+                                            body,
+                                            media_control_tx.clone(),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let _ = media_control_tx.send(
+                                            MeetingMediaControlResult::CameraDirection {
+                                                revision,
+                                                generation,
+                                                enabled: true,
+                                                request_id: 0,
+                                                mid: String::new(),
+                                                result: Err(error),
+                                            },
+                                        );
+                                    }
+                                }
                             }
                             if state == ConnectionState::Failed {
                                 return Err(AppError::new("meeting_transport", "A conexão de mídia WebRTC falhou."));

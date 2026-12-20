@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
-use crate::application::notifications::DesktopEvent;
+use crate::application::notifications::{DesktopEvent, Notice};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
@@ -19,21 +19,49 @@ use windows::{
     core::PCWSTR,
 };
 
+use super::native::NativeNotifications;
+
 const APP_ID: &str = "SuperiorTeams.Desktop";
 
-pub(crate) struct DesktopNotifications;
+pub(crate) struct DesktopNotifications {
+    events: UnboundedSender<DesktopEvent>,
+    native: Option<NativeNotifications>,
+}
 
 impl DesktopNotifications {
-    pub fn new(_events: UnboundedSender<DesktopEvent>) -> Self {
+    pub fn new(events: UnboundedSender<DesktopEvent>) -> Self {
         // This identifies the app's taskbar group; no Windows Toast APIs are
         // used for message or call notifications.
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide(APP_ID).as_ptr()));
         }
-        Self
+        Self {
+            events,
+            native: None,
+        }
     }
 
-    pub fn close(&mut self, _id: &str) {}
+    pub fn show(&mut self, notice: Notice) {
+        if self.native.is_none() {
+            match NativeNotifications::new(self.events.clone()) {
+                Ok(native) => self.native = Some(native),
+                Err(error) => {
+                    eprintln!("[notification] native backend initialization failed: {error}");
+                    let _ = self.events.send(DesktopEvent::Closed(notice.id));
+                    return;
+                }
+            }
+        }
+        if let Some(native) = &mut self.native {
+            native.show(notice);
+        }
+    }
+
+    pub fn close(&mut self, id: &str) {
+        if let Some(native) = &mut self.native {
+            native.close(id);
+        }
+    }
 
     pub fn badge(&self, count: usize, hwnd: Option<usize>, attention: bool) {
         let Some(hwnd) = hwnd else { return };

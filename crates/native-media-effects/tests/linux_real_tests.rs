@@ -102,7 +102,15 @@ fn linux_capability_probe_reports_os_simd_and_runtime_devices() {
     );
     if probe.has_hardware_vulkan_adapter {
         assert!(caps.detected_backends.contains(&HardwareBackend::Wgpu));
-        assert!(caps.eligible_backends.contains(&HardwareBackend::Wgpu));
+        // Hardware alone does not establish eligibility for a specific graph.
+        use native_media_effects::domain::policies::{WorkloadKind, select_backend_candidates};
+        let order = select_backend_candidates(
+            WorkloadKind::VideoCompositing,
+            native_media_effects::ComputePreference::Adaptive,
+            &caps,
+        );
+        assert_eq!(order.first(), Some(&HardwareBackend::Wgpu));
+        assert!(!caps.eligible_backends.contains(&HardwareBackend::Wgpu));
     } else {
         assert!(!caps.eligible_backends.contains(&HardwareBackend::Wgpu));
     }

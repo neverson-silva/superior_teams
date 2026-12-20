@@ -14,8 +14,11 @@ use crate::ui::shared::{ModalId, ModalManager};
 use crate::ui::theme::Theme;
 use crate::ui::windowing::{
     MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS, MEETING_TITLEBAR_HEIGHT_POINTS,
-    WindowChromePolicy, WindowResizeHandlesView,
 };
+#[cfg(not(target_os = "linux"))]
+use crate::ui::windowing::{WindowChromePolicy, WindowResizeHandlesView};
+#[cfg(target_os = "linux")]
+use crate::ui::windowing::{client_window_controls, uses_client_titlebar};
 use crate::ui::{
     chat::avatar_image_source,
     i18n::{Locale, tr},
@@ -48,6 +51,7 @@ pub struct MeetingView {
     companion: Entity<MeetingCompanionSelection>,
     live: Entity<MeetingLive>,
     effects_panel: Entity<MeetingEffectsPanel>,
+    #[cfg(not(target_os = "linux"))]
     resize_handles: Entity<WindowResizeHandlesView>,
     shared_background: Rc<RefCell<String>>,
     screen_state: Rc<Cell<MeetingScreen>>,
@@ -60,6 +64,8 @@ pub struct MeetingView {
     invite_on_join: bool,
     action_handler: Option<Rc<dyn Fn(MeetingViewAction)>>,
     modal_manager: ModalManager,
+    #[cfg(target_os = "linux")]
+    linux_window_frame: crate::ui::windowing::LinuxWindowFrame,
 }
 
 impl MeetingView {
@@ -166,6 +172,7 @@ impl MeetingView {
             .detach();
         }
         let effects_panel = cx.new(|_| MeetingEffectsPanel::new(theme, locale));
+        #[cfg(not(target_os = "linux"))]
         let resize_handles = cx.new(|_| {
             WindowResizeHandlesView::new(WindowChromePolicy::current().needs_resize_handles)
         });
@@ -184,6 +191,7 @@ impl MeetingView {
             companion,
             live,
             effects_panel,
+            #[cfg(not(target_os = "linux"))]
             resize_handles,
             shared_background: Rc::new(RefCell::new("none".into())),
             screen_state: Rc::new(Cell::new(MeetingScreen::Prejoin)),
@@ -196,6 +204,8 @@ impl MeetingView {
             invite_on_join: false,
             action_handler: handler,
             modal_manager: ModalManager::default(),
+            #[cfg(target_os = "linux")]
+            linux_window_frame: crate::ui::windowing::LinuxWindowFrame::default(),
         };
         view.wire_effects_panel_handler(cx);
         view
@@ -964,9 +974,9 @@ impl Render for MeetingView {
             .h_full()
             .child(screen)
             .child(self.effects_panel.clone().into_any_element());
+        #[cfg(not(target_os = "linux"))]
         let content = content.when(
-            self.screen == MeetingScreen::Connecting
-                && (cfg!(target_os = "macos") || cfg!(target_os = "linux")),
+            self.screen == MeetingScreen::Connecting && cfg!(target_os = "macos"),
             |content| {
                 let theme = self.prejoin.read_with(cx, |view, _| view.theme);
                 content.child(
@@ -976,6 +986,53 @@ impl Render for MeetingView {
                         .left_0()
                         .right_0()
                         .h(px(MEETING_TITLEBAR_HEIGHT_POINTS))
+                        .bg(gpui::rgb(
+                            theme.color_rgb("meetingPrejoinTitlebarBackground"),
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS))
+                                .right_0()
+                                .cursor(CursorStyle::Arrow)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_down),
+                                )
+                                .on_mouse_move(cx.listener(Self::connecting_titlebar_mouse_move))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_up),
+                                )
+                                .on_mouse_up_out(
+                                    MouseButton::Left,
+                                    cx.listener(Self::connecting_titlebar_mouse_up),
+                                ),
+                        ),
+                )
+            },
+        );
+        #[cfg(target_os = "linux")]
+        let content = {
+            let connecting_client_titlebar = uses_client_titlebar(window);
+            let connecting_action_handler = self.action_handler.clone();
+            content.when(
+                self.screen == MeetingScreen::Connecting && connecting_client_titlebar,
+                |content| {
+                    let theme = self.prejoin.read_with(cx, |view, _| view.theme);
+                    let locale = self.prejoin.read_with(cx, |view, _| view.locale);
+                    let titlebar = div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(MEETING_TITLEBAR_HEIGHT_POINTS))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(8.))
                         .bg(gpui::rgb(
                             theme.color_rgb("meetingPrejoinTitlebarBackground"),
                         ))
@@ -1004,10 +1061,23 @@ impl Render for MeetingView {
                                     MouseButton::Left,
                                     cx.listener(Self::connecting_titlebar_mouse_up),
                                 ),
-                        ),
-                )
-            },
-        );
+                        )
+                        .child(client_window_controls(
+                            theme,
+                            locale,
+                            window,
+                            move |_, _, _| {
+                                if let Some(handler) = &connecting_action_handler {
+                                    handler(MeetingViewAction::Prejoin(
+                                        MeetingPrejoinAction::Cancel,
+                                    ));
+                                }
+                            },
+                        ));
+                    content.child(titlebar)
+                },
+            )
+        };
         let content = content.when(has_modal, |content| {
             content.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
@@ -1022,12 +1092,16 @@ impl Render for MeetingView {
         let content = content.child(self.resize_handles.clone());
         let content = crate::ui::windowing::clip_client_window_corners(window, content);
         #[cfg(target_os = "linux")]
-        return div()
-            .relative()
-            .size_full()
-            .child(content)
-            .child(self.resize_handles.clone())
-            .into_any_element();
+        {
+            let mut frame_theme = self.prejoin.read_with(cx, |view, _| view.theme);
+            frame_theme.line = frame_theme.color_rgb("meetingPrejoinBorder");
+            let content = div()
+                .relative()
+                .size_full()
+                .child(content)
+                .into_any_element();
+            return self.linux_window_frame.wrap(window, content, frame_theme);
+        }
         #[cfg(not(target_os = "linux"))]
         content
     }

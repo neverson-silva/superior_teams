@@ -67,11 +67,15 @@ pub fn probe_host_capabilities() -> CapabilityReport {
         compiled_features.push("windows-dx12");
     } else if cfg!(target_os = "linux") {
         compiled_features.push("linux-vulkan");
+        if cfg!(all(target_arch = "x86_64", feature = "linux-cuda-matting")) {
+            compiled_features.push("linux-cuda-matting");
+        }
         if cfg!(feature = "linux-openvino") {
             compiled_features.push("linux-openvino-npu");
         }
         if cfg!(feature = "linux-wgpu-inference") {
             compiled_features.push("linux-wgpu-onnx");
+            compiled_features.push("linux-gpu-onnx");
         }
     }
 

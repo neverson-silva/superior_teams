@@ -17,10 +17,6 @@ use std::{
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt, prelude::*};
 
-// This direct dependency activates the instrumented version of GPUI's patched renderer.
-#[allow(unused_imports)]
-use gpui_renderer_wgpu as _;
-
 static STARTED_AT: OnceLock<Instant> = OnceLock::new();
 static STOP_SAMPLER: AtomicBool = AtomicBool::new(false);
 static SAMPLER_THREAD: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();

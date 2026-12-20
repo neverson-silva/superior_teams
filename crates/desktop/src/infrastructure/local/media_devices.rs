@@ -82,6 +82,8 @@ pub(crate) fn discover_audio_devices()
             AudioDirection::Output => outputs.push(device),
         }
     }
+    inputs.sort_by_key(|device| !device.is_default);
+    outputs.sort_by_key(|device| !device.is_default);
     Ok((inputs, outputs))
 }
 
@@ -185,7 +187,6 @@ pub(crate) struct CameraPreviewCapture {
     video_processor: Option<VideoEffectsProcessor>,
     pending_processor: Option<mpsc::Receiver<VideoEffectsProcessor>>,
     processor_init_failed: bool,
-    frame_sequence: u64,
 }
 
 impl CameraPreviewCapture {
@@ -214,7 +215,6 @@ impl CameraPreviewCapture {
             video_processor: None,
             pending_processor,
             processor_init_failed: false,
-            frame_sequence: 0,
         })
     }
 
@@ -252,7 +252,6 @@ impl CameraPreviewCapture {
             .copy_for_preview(&frame)
             .map_err(|error| error.to_string())?;
 
-        self.frame_sequence = self.frame_sequence.wrapping_add(1);
         self.poll_pending_processor();
 
         let should_process = self
@@ -282,8 +281,11 @@ impl CameraPreviewCapture {
 
         let w = preview.width;
         let h = preview.height;
-        let cpu_frame =
-            build_bgra_video_frame(&preview, self.frame_sequence, frame.metadata().timestamp_ns)?;
+        let cpu_frame = build_bgra_video_frame(
+            &preview,
+            frame.metadata().sequence,
+            frame.metadata().timestamp_ns,
+        )?;
 
         match processor.process(cpu_frame) {
             Ok(processed) => {
