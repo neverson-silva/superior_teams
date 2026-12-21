@@ -170,7 +170,10 @@ impl StartupData {
             "innerThreadId": chat_id,
             "message": message,
         });
-        let url = CHAT_SERVICE_ROOT.replace("/users/ME/conversations", "/users/ME/drafts");
+        let url = self
+            .chat_service_root()
+            .await
+            .replace("/users/ME/conversations", "/users/ME/drafts");
         self.send_chat_service_json(
             reqwest::Method::POST,
             &url,
@@ -644,7 +647,7 @@ impl StartupData {
         file_properties: &Value,
         is_important: bool,
     ) -> Result<String, AppError> {
-        let url = chat_service_messages_route(chat_id)?;
+        let url = self.chat_service_messages_route(chat_id).await?;
         let properties = json!({"importance":if is_important {"high"} else {""},"links":"[]","mentions":"[]","onbehalfof":null,"files":file_properties.to_string(),"qtdMsgs":"[]","formatVariant":"TEAMS"});
         let payload = json!({"clientmessageid":uuid::Uuid::new_v4().to_string(),"content":html,"messagetype":"RichText/Html","contenttype":"text","imdisplayname":display_name,"amsreferences":[],"properties":properties});
         let value = self
@@ -870,6 +873,52 @@ impl StartupData {
                 "message_content_invalid",
                 "A mensagem está vazia ou excede o limite de 8 MB.",
             ));
+        }
+        if self.auth.account_kind() == crate::domain::account::AccountKind::Personal {
+            let url = self.chat_service_messages_route(chat_id).await?;
+            let client_message_id = uuid::Uuid::new_v4().to_string();
+            let payload = json!({
+                "clientmessageid": client_message_id,
+                "content": html,
+                "messagetype": "RichText/Html",
+                "contenttype": "text",
+                "properties": {
+                    "importance": if is_important { "high" } else { "" }
+                }
+            });
+            let value = self
+                .post_chat_service_json(&url, payload, "enviar a mensagem")
+                .await?;
+            let id = value
+                .get("OriginalArrivalTime")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| Utc::now().timestamp_millis().to_string());
+            let created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+            return Ok(Message {
+                id,
+                chat_id: chat_id.to_owned(),
+                sender_id: None,
+                sender_name: String::new(),
+                body: plain,
+                created_at,
+                is_mine: true,
+                delivery_state: "sent".into(),
+                read_receipt_state: None,
+                is_important,
+                is_urgent: false,
+                reactions: Vec::new(),
+                content: MessageContent {
+                    blocks: domain_blocks,
+                    mentions: graph_mentions,
+                    ..MessageContent::default()
+                },
+                modified_at: None,
+            });
         }
         let token = self
             .auth

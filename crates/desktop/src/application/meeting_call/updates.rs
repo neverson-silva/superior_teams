@@ -30,18 +30,28 @@ pub fn meeting_call_update_channel(
 
 impl MeetingCallUpdateSender {
     pub fn send(&self, update: MeetingCallUpdate) -> Result<(), MeetingCallUpdate> {
+        // Keep all local media snapshots in one place. A snapshot queued
+        // after an overflow must not be followed by the older overflow copy.
+        if update.kind == "mediaState" {
+            return self.store_latest(update);
+        }
         match self.sender.try_send(update) {
             Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(update)) => {
-                if let Ok(mut overflow) = self.overflow.lock() {
-                    overflow.insert(update.kind.clone(), update);
-                    self.overflow_ready.notify_one();
-                    Ok(())
-                } else {
-                    Err(update)
-                }
-            }
+            Err(mpsc::error::TrySendError::Full(update)) => self.store_latest(update),
             Err(mpsc::error::TrySendError::Closed(update)) => Err(update),
+        }
+    }
+
+    fn store_latest(&self, update: MeetingCallUpdate) -> Result<(), MeetingCallUpdate> {
+        if self.sender.is_closed() {
+            return Err(update);
+        }
+        if let Ok(mut overflow) = self.overflow.lock() {
+            overflow.insert(update.kind.clone(), update);
+            self.overflow_ready.notify_one();
+            Ok(())
+        } else {
+            Err(update)
         }
     }
 

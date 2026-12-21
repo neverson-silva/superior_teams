@@ -363,6 +363,7 @@ pub struct AppBackendRust {
     pub(crate) meeting_call_screen_share_active: bool,
     pub(crate) meeting_call_microphone_enabled: bool,
     pub(crate) meeting_call_camera_enabled: bool,
+    pub(crate) meeting_call_camera_requested: bool,
     pub(crate) meeting_call_video_frame: Option<Arc<gpui::RenderImage>>,
     pub(crate) meeting_call_participant_video_frames: HashMap<String, Arc<gpui::RenderImage>>,
     pub(crate) meeting_camera_preview_state: Arc<str>,
@@ -551,6 +552,7 @@ impl Default for AppBackendRust {
             meeting_call_screen_share_active: false,
             meeting_call_microphone_enabled: false,
             meeting_call_camera_enabled: false,
+            meeting_call_camera_requested: false,
             meeting_call_video_frame: None,
             meeting_call_participant_video_frames: HashMap::new(),
             meeting_camera_preview_state: Arc::from("off"),
@@ -1497,8 +1499,10 @@ pub mod backend_model {
             &self.rust.meeting_call_camera_enabled
         }
 
-        pub fn set_meeting_call_camera_enabled(self: Pin<&mut Self>, value: bool) {
-            self.get_mut().rust.meeting_call_camera_enabled = value;
+        pub fn set_meeting_call_camera_state(self: Pin<&mut Self>, enabled: bool, requested: bool) {
+            let rust = &mut self.get_mut().rust;
+            rust.meeting_call_camera_enabled = enabled;
+            rust.meeting_call_camera_requested = requested;
         }
 
         pub fn meeting_call_video_frame(&self) -> Option<Arc<gpui::RenderImage>> {

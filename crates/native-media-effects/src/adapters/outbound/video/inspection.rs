@@ -1,4 +1,4 @@
-//! Offline inspection only. The live camera pipeline never writes image files.
+//! Development-only GPU readback helpers for explicit diagnostics.
 use image::{GrayImage, RgbaImage};
 use std::path::Path;
 
@@ -45,6 +45,17 @@ pub(super) fn read_floats(
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
 ) -> Result<Vec<u8>, String> {
+    Ok(read_float_values(device, queue, src)?
+        .into_iter()
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+        .collect())
+}
+
+pub(super) fn read_float_values(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+) -> Result<Vec<f32>, String> {
     let dst = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("blur inspection"),
         size: src.size(),
@@ -70,6 +81,6 @@ pub(super) fn read_floats(
         .map_err(|e| e.to_string())?;
     Ok(data
         .chunks_exact(4)
-        .map(|v| (f32::from_ne_bytes(v.try_into().unwrap()) * 255.).round() as u8)
+        .map(|v| f32::from_ne_bytes(v.try_into().unwrap()))
         .collect())
 }

@@ -74,6 +74,7 @@ impl PersonSegmentationPort for FakeSegmenter {
             height: fmt.height,
             timestamp_ns: frame.metadata().timestamp_ns,
             data: vec![200; (fmt.width * fmt.height) as usize],
+            probabilities: None,
         })
     }
     fn reset(&mut self) {}

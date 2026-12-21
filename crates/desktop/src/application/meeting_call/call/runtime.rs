@@ -1,6 +1,8 @@
 //! Runtime operations for a live meeting.
 use super::*;
 
+const CAMERA_REOPEN_STABLE_PERIOD: Duration = Duration::from_secs(30);
+
 #[cfg(feature = "dev-profiling")]
 struct SlowCallPumpStep {
     branch: &'static str,
@@ -279,6 +281,7 @@ impl MeetingCall {
         let mut microphone_unmute_pending_revision: Option<u64> = None;
         let mut camera_revision = 0_u64;
         let mut camera_capture_pending: Option<(u64, u64)> = None;
+        let mut last_camera_reopen: Option<(u64, StdInstant)> = None;
         let mut voice_worker = self.computer_audio.then(|| {
             VoiceIoWorker::start(
                 self.microphone_device_id.clone(),
@@ -319,13 +322,7 @@ impl MeetingCall {
         }
         self.set_local_camera_enabled(false, &updates);
         self.set_local_participant_muted(!self.microphone_enabled, &updates);
-        let _ = updates.send(MeetingCallUpdate {
-            kind: "mediaState".into(),
-            data: json!({
-                "microphoneEnabled": self.microphone_enabled,
-                "cameraEnabled": local_camera_enabled,
-            }),
-        });
+        self.publish_local_media_state(local_camera_enabled, &updates);
         let local_participant_id = self.participant.mri.clone();
         let mut rtc_connected = false;
         let mut muted_speech_detector = MutedSpeechDetector::default();
@@ -590,13 +587,7 @@ impl MeetingCall {
                                         microphone_rtp_gate.store(false, Ordering::Release);
                                         self.microphone_enabled = false;
                                         self.set_local_participant_muted(true, &updates);
-                                        let _ = updates.send(MeetingCallUpdate {
-                                            kind: "mediaState".into(),
-                                            data: json!({
-                                                "microphoneEnabled": false,
-                                                "cameraEnabled": local_camera_enabled,
-                                            }),
-                                        });
+                                        self.publish_local_media_state(local_camera_enabled, &updates);
                                         let _ = updates.send(MeetingCallUpdate {
                                             kind: "issue".into(),
                                             data: json!({"code":"meeting_transport","detail":"audio sender closed"}),
@@ -645,13 +636,7 @@ impl MeetingCall {
                                 );
                             }
                             self.set_local_participant_muted(true, &updates);
-                            let _ = updates.send(MeetingCallUpdate {
-                                kind: "mediaState".into(),
-                                data: json!({
-                                    "microphoneEnabled": false,
-                                    "cameraEnabled": local_camera_enabled,
-                                }),
-                            });
+                            self.publish_local_media_state(local_camera_enabled, &updates);
                             if was_enabled
                                 && let Ok((url, body, sequence)) = self.microphone_state_request(false)
                             {
@@ -810,19 +795,15 @@ impl MeetingCall {
                                         camera_revision = camera_revision.wrapping_add(1).max(1);
                                         local_camera_generation =
                                             local_camera_generation.wrapping_add(1);
+                                        camera_rtp_generation
+                                            .store(local_camera_generation, Ordering::Release);
                                         if let Some(worker) = camera_worker.take() {
                                             spawn_camera_worker_stop(worker);
                                         }
                                         local_camera_enabled = false;
                                         self.set_local_camera_enabled(false, &updates);
                                         updates.remove_participant_video_frame(&local_participant_id);
-                                        let _ = updates.send(MeetingCallUpdate {
-                                            kind: "mediaState".into(),
-                                            data: json!({
-                                                "microphoneEnabled": self.microphone_enabled,
-                                                "cameraEnabled": false,
-                                            }),
-                                        });
+                                        self.publish_local_media_state(false, &updates);
                                         if rtc_connected {
                                             match self.camera_direction_request(false) {
                                                 Ok((url, body, mid, request_id)) => {
@@ -884,24 +865,62 @@ impl MeetingCall {
                         match kind {
                             LocalVideoKind::Camera => {
                                 let was_published = local_camera_rtp_enabled;
+                                let was_requested = self.camera_enabled;
+                                let reopen = cfg!(target_os = "linux")
+                                    && stage == "capture_read"
+                                    && was_requested
+                                    && rtc_connected
+                                    && last_camera_reopen.is_none_or(|(reopened_generation, at)| {
+                                        reopened_generation != generation
+                                            || at.elapsed() >= CAMERA_REOPEN_STABLE_PERIOD
+                                    });
                                 camera_rtp_gate.store(false, Ordering::Release);
                                 camera_revision = camera_revision.wrapping_add(1).max(1);
                                 camera_capture_pending = None;
                                 local_camera_generation = local_camera_generation.wrapping_add(1);
                                 camera_rtp_generation.store(local_camera_generation, Ordering::Release);
-                                local_camera_rtp_enabled = false;
+                                local_camera_rtp_enabled = reopen && was_published;
+                                local_camera_enabled = false;
+                                self.camera_enabled = reopen;
+                                self.set_local_camera_enabled(false, &updates);
+                                updates.remove_participant_video_frame(&local_participant_id);
+                                self.publish_local_media_state(false, &updates);
+                                if reopen {
+                                    let generation = local_camera_generation;
+                                    last_camera_reopen = Some((generation, StdInstant::now()));
+                                    camera_capture_pending = Some((camera_revision, generation));
+                                    last_camera_keyframe_request_at = None;
+                                    crate::startup_trace::meeting_event(
+                                        "meeting_media_stage",
+                                        generation,
+                                        "meeting-call",
+                                        "kind=camera stage=capture_reopen outcome=starting",
+                                    );
+                                    spawn_camera_capture(
+                                        camera_revision,
+                                        generation,
+                                        &camera_rtp_generation,
+                                        camera_worker.take(),
+                                        self.camera_device_id.clone(),
+                                        video_events_tx.clone(),
+                                        video_failures_tx.clone(),
+                                        media_effects.clone(),
+                                        media_control_tx.clone(),
+                                    );
+                                    if !was_published {
+                                        self.request_camera_direction_update(
+                                            camera_revision,
+                                            generation,
+                                            true,
+                                            &media_control_tx,
+                                        );
+                                    }
+                                    continue;
+                                }
                                 if let Some(worker) = camera_worker.take() {
                                     spawn_camera_worker_stop(worker);
                                 }
-                                local_camera_enabled = false;
-                                self.camera_enabled = false;
-                                self.set_local_camera_enabled(false, &updates);
-                                updates.remove_participant_video_frame(&local_participant_id);
-                                let _ = updates.send(MeetingCallUpdate {
-                                    kind: "mediaState".into(),
-                                    data: json!({"microphoneEnabled":self.microphone_enabled,"cameraEnabled":false}),
-                                });
-                                if was_published
+                                if (was_requested || was_published)
                                     && rtc_connected
                                     && let Ok((url, body, mid, request_id)) =
                                         self.camera_direction_request(false)
@@ -988,6 +1007,8 @@ impl MeetingCall {
                                 spawn_camera_capture(
                                     revision,
                                     generation,
+                                    &camera_rtp_generation,
+                                    None,
                                     self.camera_device_id.clone(),
                                     video_events_tx.clone(),
                                     video_failures_tx.clone(),
@@ -1785,10 +1806,7 @@ impl MeetingCall {
                                 media_control_tx.clone(),
                             );
                         }
-                        let _ = updates.send(MeetingCallUpdate {
-                            kind: "mediaState".into(),
-                            data: json!({"microphoneEnabled":false,"cameraEnabled":false}),
-                        });
+                        self.publish_local_media_state(false, &updates);
                     }
                     self.advance_recorder_flows(&recorder_results_tx, &updates);
                     let max_bitrate_bps = self.camera_max_bitrate_bps.load(Ordering::Acquire);
@@ -1977,6 +1995,12 @@ impl MeetingCall {
                 self.ended, self.camera_enabled, self.microphone_enabled,
             ),
         );
+        self.camera_enabled = false;
+        self.publish_local_media_state(false, &updates);
+        updates.remove_participant_video_frame(&local_participant_id);
+        if let Some(worker) = camera_worker.take() {
+            worker.stop().await;
+        }
 
         // Dropping each sender lets the decoder drain its bounded queue and
         // exit; join the workers before tearing down the RTC session.
@@ -1991,10 +2015,7 @@ impl MeetingCall {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
         updates.clear_participant_video_frames();
-        if let Some(worker) = camera_worker.take() {
-            worker.stop().await;
-        }
-        if local_camera_enabled {
+        if local_camera_enabled || local_camera_rtp_enabled {
             match self.set_camera_direction(false).await {
                 Ok(()) => crate::startup_trace::meeting_event(
                     "meeting_media_stage",
@@ -2012,7 +2033,6 @@ impl MeetingCall {
                     ),
                 ),
             }
-            self.camera_enabled = false;
         }
         if let Some(worker) = screen_worker.take() {
             worker.stop().await;

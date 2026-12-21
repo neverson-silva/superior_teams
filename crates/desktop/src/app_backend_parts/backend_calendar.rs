@@ -1145,7 +1145,7 @@ pub(super) fn join_meeting(
         .set_meeting_call_state(String::from("starting"));
     this.as_mut().set_meeting_call_issue(String::from(""));
     this.as_mut().set_meeting_call_microphone_enabled(false);
-    this.as_mut().set_meeting_call_camera_enabled(false);
+    this.as_mut().set_meeting_call_camera_state(false, false);
     this.as_mut()
         .set_meeting_call_roster_json(String::from("{\"participants\":{}}"));
     this.as_mut().set_meeting_call_media_status_json(String::from(
@@ -1579,7 +1579,7 @@ pub(super) fn join_meeting(
                                 ));
                                 if matches!(state, "ended" | "failed" | "idle") {
                                     object.as_mut().set_meeting_call_screen_share_active(false);
-                                    object.as_mut().set_meeting_call_camera_enabled(false);
+                                    object.as_mut().set_meeting_call_camera_state(false, false);
                                     object.as_mut().set_meeting_call_video_frame(None);
                                     object.as_mut().set_meeting_call_reactions_json("[]".into());
                                     object.as_mut().set_meeting_call_media_status_json(String::from(
@@ -1641,8 +1641,9 @@ pub(super) fn join_meeting(
                                 object.as_mut().set_meeting_call_microphone_enabled(
                                     update.data["microphoneEnabled"].as_bool().unwrap_or(false),
                                 );
-                                object.as_mut().set_meeting_call_camera_enabled(
+                                object.as_mut().set_meeting_call_camera_state(
                                     update.data["cameraEnabled"].as_bool().unwrap_or(false),
+                                    update.data["cameraRequested"].as_bool().unwrap_or(false),
                                 );
                             }
                             "screenShare" => {
@@ -1795,7 +1796,7 @@ pub(super) fn join_meeting(
                 slot.take();
             }
             object.as_mut().set_meeting_call_busy(false);
-            object.as_mut().set_meeting_call_camera_enabled(false);
+            object.as_mut().set_meeting_call_camera_state(false, false);
             object.as_mut().set_meeting_call_screen_share_active(false);
             object.as_mut().set_meeting_call_video_frame(None);
             match result {

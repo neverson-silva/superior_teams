@@ -12,13 +12,16 @@ use super::{
 };
 use crate::ui::shared::{ModalId, ModalManager};
 use crate::ui::theme::Theme;
+#[cfg(target_os = "linux")]
+use crate::ui::windowing::{
+    CLIENT_WINDOW_CORNER_RADIUS_POINTS, client_window_controls, client_window_corner_mask,
+    uses_client_titlebar,
+};
 use crate::ui::windowing::{
     MEETING_TITLEBAR_CONTENT_LEFT_INSET_MACOS_POINTS, MEETING_TITLEBAR_HEIGHT_POINTS,
 };
 #[cfg(not(target_os = "linux"))]
 use crate::ui::windowing::{WindowChromePolicy, WindowResizeHandlesView};
-#[cfg(target_os = "linux")]
-use crate::ui::windowing::{client_window_controls, uses_client_titlebar};
 use crate::ui::{
     chat::avatar_image_source,
     i18n::{Locale, tr},
@@ -740,6 +743,7 @@ impl MeetingView {
         participants: Vec<MeetingParticipant>,
         microphone_on: bool,
         camera_on: bool,
+        camera_requested: bool,
         screen_share_active: bool,
     ) {
         let call_state = call_state.into();
@@ -747,7 +751,12 @@ impl MeetingView {
         self.live.update(cx, move |view, cx| {
             view.set_call_state(call_state, issue, cx);
             view.set_participants(participants);
-            view.set_media_state(microphone_on, camera_on, screen_share_active);
+            view.set_media_state(
+                microphone_on,
+                camera_on,
+                camera_requested,
+                screen_share_active,
+            );
             view.sync_waiting_prompt(cx);
             cx.notify();
         });
@@ -1088,6 +1097,20 @@ impl Render for MeetingView {
                 }
             }))
         });
+        #[cfg(target_os = "linux")]
+        let content = {
+            let corners = client_window_corner_mask(window);
+            let radius = px(CLIENT_WINDOW_CORNER_RADIUS_POINTS);
+            div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .when(corners.top_left, |root| root.rounded_tl(radius))
+                .when(corners.top_right, |root| root.rounded_tr(radius))
+                .when(corners.bottom_right, |root| root.rounded_br(radius))
+                .when(corners.bottom_left, |root| root.rounded_bl(radius))
+                .child(content)
+        };
         #[cfg(not(target_os = "linux"))]
         let content = content.child(self.resize_handles.clone());
         let content = crate::ui::windowing::clip_client_window_corners(window, content);

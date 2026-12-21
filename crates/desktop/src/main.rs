@@ -42,6 +42,12 @@ pub mod syntax_highlighting;
 pub mod ui;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().any(|arg| arg == "--superior-teams-xwayland-notification-helper") {
+        infrastructure::local::desktop_notifications::run_xwayland_notification_helper();
+        return;
+    }
+
     infrastructure::local::configure_gpui_gpu_preference();
 
     #[cfg(debug_assertions)]
@@ -61,16 +67,35 @@ fn main() {
         return;
     }
 
-    let profile = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let profile = profile.windows(2).find_map(|arguments| {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let profile = args.windows(2).find_map(|arguments| {
         (arguments[0] == "--profile").then(|| arguments[1].to_string_lossy().into_owned())
     });
     infrastructure::local::initialize_instance_profile(profile.as_deref());
-    let tenant = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let tenant = tenant.windows(2).find_map(|arguments| {
+    let tenant = args.windows(2).find_map(|arguments| {
         (arguments[0] == "--tenant").then(|| arguments[1].to_string_lossy().into_owned())
     });
     infrastructure::local::initialize_instance_tenant(tenant.as_deref());
+    let account_kind = args
+        .windows(2)
+        .find_map(|arguments| {
+            (arguments[0] == "--account-kind").then(|| arguments[1].to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            infrastructure::local::account_registry::local_account_manager()
+                .saved_account_kind(infrastructure::local::instance_profile())
+                .map(|kind| kind.as_cli_value().to_owned())
+        });
+    infrastructure::local::initialize_instance_account_kind(account_kind.as_deref());
+
+    // If an identical (profile, tenant) instance is already running, focus it
+    // immediately before GPUI or RocksDB initialize.
+    if infrastructure::local::instance_ipc::try_activate_instance(
+        infrastructure::local::instance_profile(),
+        infrastructure::local::instance_tenant(),
+    ) {
+        return;
+    }
     dev_profiling::start();
     startup_trace::start();
     #[cfg(all(feature = "dev-profiling", debug_assertions))]
@@ -81,6 +106,8 @@ fn main() {
     )
     .entered();
     ui::app::SuperiorTeamsApp::run();
+    infrastructure::local::account_registry::local_account_manager()
+        .cleanup_pending_profile_on_exit(infrastructure::local::instance_profile());
     #[cfg(all(feature = "dev-profiling", debug_assertions))]
     drop(app_lifecycle);
     startup_trace::event("application_stopped", 0, "process", "");

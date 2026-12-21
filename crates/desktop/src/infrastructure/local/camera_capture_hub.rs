@@ -42,6 +42,10 @@ const ACTIVE_POLL: Duration = Duration::from_millis(4);
 /// With no frame consumer (a lease only) the thread just drains the native
 /// queue at a low rate so producer buffers are returned.
 const IDLE_DRAIN: Duration = Duration::from_millis(100);
+#[cfg(target_os = "linux")]
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const FRAME_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 static HOSTS_OPENED: AtomicU64 = AtomicU64::new(0);
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
@@ -173,6 +177,7 @@ impl CameraSubscription {
             .state()
             .subscribers
             .retain(|(id, _)| *id != self.id);
+        while self.queue.try_pop().is_some() {}
         self.shared.stop_if_unused();
     }
 }
@@ -265,8 +270,18 @@ pub(crate) fn sessions_opened() -> u64 {
 /// when no live session for it exists. Blocks while the device opens, so call
 /// it from a blocking worker, never from the UI thread.
 pub(crate) fn acquire(camera_id: Option<&str>) -> Result<CameraSubscription, String> {
+    acquire_if_current(camera_id, || true)
+}
+
+pub(crate) fn acquire_if_current(
+    camera_id: Option<&str>,
+    is_current: impl Fn() -> bool,
+) -> Result<CameraSubscription, String> {
     let key = camera_key(camera_id);
     let mut guard = lock_hub();
+    if !is_current() {
+        return Err("camera capture was cancelled".into());
+    }
     if let Some(host) = guard.as_ref()
         && host.shared.key == key
         && let Some(subscription) = host.shared.subscribe()
@@ -288,6 +303,9 @@ pub(crate) fn acquire(camera_id: Option<&str>) -> Result<CameraSubscription, Str
         if let Some(thread) = previous.thread.take() {
             let _ = thread.join();
         }
+    }
+    if !is_current() {
+        return Err("camera capture was cancelled".into());
     }
 
     let source = if key.is_empty() {
@@ -385,19 +403,27 @@ fn host_main(
         cfg!(debug_assertions) && std::env::var("SUPERIOR_BLUR_TRACE").as_deref() == Ok("1");
     let trace_queues = crate::startup_trace::meeting_enabled() || blur_trace;
     let mut captured = 0_u64;
-    loop {
+    #[cfg(target_os = "linux")]
+    let capture_started_at = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_frame_at: Option<Instant> = None;
+    let failure = loop {
         let consumers = {
             let mut state = shared.state();
             if state.stopping
                 || (state.subscribers.is_empty() && shared.leases.load(Ordering::Acquire) == 0)
             {
                 state.stopping = true;
-                break;
+                break None;
             }
             state.subscribers.len()
         };
         match session.try_next_frame() {
             Ok(Some(frame)) => {
+                #[cfg(target_os = "linux")]
+                {
+                    last_frame_at = Some(Instant::now());
+                }
                 if blur_trace {
                     captured += 1;
                 }
@@ -406,6 +432,24 @@ fn host_main(
                 }
             }
             Ok(None) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let (since, timeout) = last_frame_at
+                        .map_or((capture_started_at, FIRST_FRAME_TIMEOUT), |last_frame| {
+                            (last_frame, FRAME_STALL_TIMEOUT)
+                        });
+                    let gap = since.elapsed();
+                    if gap >= timeout {
+                        trace(
+                            "frame_timeout",
+                            &format!("frame_gap_ms={}", gap.as_millis()),
+                        );
+                        break Some(format!(
+                            "camera capture timed out after {} ms without a frame",
+                            gap.as_millis()
+                        ));
+                    }
+                }
                 thread::park_timeout(if consumers > 0 {
                     ACTIVE_POLL
                 } else {
@@ -413,8 +457,7 @@ fn host_main(
                 });
             }
             Err(error) => {
-                shared.state().failure = Some(error.to_string());
-                break;
+                break Some(error.to_string());
             }
         }
         if trace_queues && queue_report_at.elapsed() >= Duration::from_secs(5) {
@@ -442,18 +485,35 @@ fn host_main(
             trace("queue_window", &queues);
             queue_report_at = Instant::now();
         }
-    }
+    };
 
-    let _ = session.stop();
-    drop(session);
-    shared.alive.store(false, Ordering::Release);
-    {
-        // Disconnect remaining consumers so they observe the end of capture.
+    // End the subscription before waiting on native teardown. Reopening waits
+    // for this host thread to finish, and queued native frames must release
+    // their buffers before the driver can finish closing the device.
+    let subscribers = {
         let mut state = shared.state();
         state.stopping = true;
-        state.subscribers.clear();
+        state.failure = failure;
+        std::mem::take(&mut state.subscribers)
+    };
+    for (_, queue) in subscribers {
+        while queue.try_pop().is_some() {}
     }
-    trace("host_stopped", "");
+    shared.alive.store(false, Ordering::Release);
+    let stopped = session.stop();
+    drop(session);
+    match stopped {
+        Ok(()) => trace("host_stopped", "outcome=ok"),
+        Err(error) => {
+            trace(
+                "host_stopped",
+                &format!(
+                    "outcome=error detail_hash={}",
+                    crate::startup_trace::short_hash(&error.to_string())
+                ),
+            );
+        }
+    }
 }
 
 fn fan_out(shared: &HostShared, frame: VideoFrame) {

@@ -95,8 +95,10 @@ fn main() {
             "h264_vaapi",
         ],
     );
-    let cpu_sw_enc_ms =
-        measure_ffmpeg_encode_ms("cpu_libx264_ultrafast", &["-c:v", "libx264", "-preset", "ultrafast"]);
+    let cpu_sw_enc_ms = measure_ffmpeg_encode_ms(
+        "cpu_libx264_ultrafast",
+        &["-c:v", "libx264", "-preset", "ultrafast"],
+    );
     println!(
         "Codec encode baseline (per frame @ {WIDTH}x{HEIGHT}): Intel VA-API={:.2}ms | CPU libx264(ultrafast)={:.2}ms",
         intel_vaapi_enc_ms.unwrap_or(-1.0),
@@ -107,12 +109,18 @@ fn main() {
     println!("\n[1] Hybrid: NVIDIA MX450 (seg+blur) + Intel Iris Xe (VA-API encode)");
     bench_effects_pipeline(
         "hybrid-nvidia-intel",
-        || WgpuOnnxSegmenter::try_new_with_selector(WgpuAdapterSelector::DeviceType(wgpu::DeviceType::DiscreteGpu))
-            .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>),
-        || Box::new(WgpuVideoCompositor::with_adapter_selector(
-            false,
-            WgpuAdapterSelector::DeviceType(wgpu::DeviceType::DiscreteGpu),
-        )) as Box<dyn VideoCompositorPort>,
+        || {
+            WgpuOnnxSegmenter::try_new_with_selector(WgpuAdapterSelector::DeviceType(
+                wgpu::DeviceType::DiscreteGpu,
+            ))
+            .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>)
+        },
+        || {
+            Box::new(WgpuVideoCompositor::with_adapter_selector(
+                false,
+                WgpuAdapterSelector::DeviceType(wgpu::DeviceType::DiscreteGpu),
+            )) as Box<dyn VideoCompositorPort>
+        },
         &frames,
         &blur_cfg,
         intel_vaapi_enc_ms.unwrap_or(0.0),
@@ -123,12 +131,18 @@ fn main() {
     println!("\n[2] Full Intel Iris Xe (seg+blur+VA-API encode)");
     bench_effects_pipeline(
         "full-intel-iris-xe",
-        || WgpuOnnxSegmenter::try_new_with_selector(WgpuAdapterSelector::DeviceType(wgpu::DeviceType::IntegratedGpu))
-            .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>),
-        || Box::new(WgpuVideoCompositor::with_adapter_selector(
-            false,
-            WgpuAdapterSelector::DeviceType(wgpu::DeviceType::IntegratedGpu),
-        )) as Box<dyn VideoCompositorPort>,
+        || {
+            WgpuOnnxSegmenter::try_new_with_selector(WgpuAdapterSelector::DeviceType(
+                wgpu::DeviceType::IntegratedGpu,
+            ))
+            .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>)
+        },
+        || {
+            Box::new(WgpuVideoCompositor::with_adapter_selector(
+                false,
+                WgpuAdapterSelector::DeviceType(wgpu::DeviceType::IntegratedGpu),
+            )) as Box<dyn VideoCompositorPort>
+        },
         &frames,
         &blur_cfg,
         intel_vaapi_enc_ms.unwrap_or(0.0),
@@ -140,15 +154,19 @@ fn main() {
     if std::path::Path::new("/dev/accel/accel0").exists() {
         println!("  NPU device present; OpenVINO validation shown above.");
     } else {
-        println!("  Unavailable on this host (no /dev/accel/accel0; 11th gen TigerLake has no NPU).");
+        println!(
+            "  Unavailable on this host (no /dev/accel/accel0; 11th gen TigerLake has no NPU)."
+        );
     }
 
     // 4. Software CPU
     println!("\n[4] Software CPU (Tract ONNX + CPU compositor + SW encode)");
     bench_effects_pipeline(
         "cpu-software",
-        || TractNeuralSegmenter::with_quality(QualityProfile::Auto)
-            .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>),
+        || {
+            TractNeuralSegmenter::with_quality(QualityProfile::Auto)
+                .map(|s| Box::new(s) as Box<dyn PersonSegmentationPort>)
+        },
         || Box::new(CpuVideoCompositor::new()) as Box<dyn VideoCompositorPort>,
         &frames,
         &blur_cfg,
@@ -159,7 +177,8 @@ fn main() {
 
 fn bench_effects_pipeline(
     label: &str,
-    make_seg: impl FnOnce() -> Result<Box<dyn PersonSegmentationPort>, native_media_effects::EffectsError>,
+    make_seg: impl FnOnce()
+        -> Result<Box<dyn PersonSegmentationPort>, native_media_effects::EffectsError>,
     make_comp: impl FnOnce() -> Box<dyn VideoCompositorPort>,
     frames: &[VideoFrame],
     cfg: &VideoEffectsConfig,
@@ -190,7 +209,9 @@ fn bench_effects_pipeline(
         let t0 = Instant::now();
         let mask = seg.segment(frame).expect("segment frame");
         let t1 = Instant::now();
-        let _out = comp.compose(frame.clone(), Some(&mask), cfg).expect("compose frame");
+        let _out = comp
+            .compose(frame.clone(), Some(&mask), cfg)
+            .expect("compose frame");
         let t2 = Instant::now();
 
         if idx >= WARMUP_FRAMES {

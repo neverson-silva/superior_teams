@@ -21,6 +21,17 @@ use std::{
 
 pub(crate) const INCOMING_NOTIFICATION_WIDTH: f32 = 328.;
 pub(crate) const INCOMING_NOTIFICATION_HEIGHT: f32 = 310.;
+pub(crate) const INCOMING_CARD_RADIUS: f32 = 20.;
+pub(crate) const INCOMING_AVATAR_SIZE: f32 = 58.;
+pub(crate) const INCOMING_ACTION_BUTTON_SIZE: f32 = 46.;
+pub(crate) const INCOMING_ACCEPT_COLOR: u32 = 0x62c161;
+pub(crate) const INCOMING_DECLINE_COLOR: u32 = 0xdf4a4f;
+pub(crate) const INCOMING_SOLID_BG: u32 = crate::ui::notifications::NOTIFICATION_CARD_BACKGROUND;
+pub(crate) const INCOMING_AVATAR_BG: u32 = 0xaaa2bd;
+pub(crate) const INCOMING_TEXT_COLOR: u32 = 0xf5f5fa;
+pub(crate) const INCOMING_MUTED_COLOR: u32 = 0xd3d0df;
+pub(crate) const INCOMING_SUBTITLE_COLOR: u32 = 0xd5d2df;
+pub(crate) const INCOMING_SUBJECT_COLOR: u32 = 0xb8b4c6;
 
 pub(crate) struct IncomingCallNotificationView {
     pub data: IncomingCallSnapshot,
@@ -103,9 +114,9 @@ impl IncomingCallNotificationView {
         let active = self.data.phase == IncomingCallPhase::Ringing && self.exiting.is_none();
         let label = tr(self.locale, key, fallback);
         let color = if action == IncomingCallAction::Decline {
-            0xdf4a4f
+            INCOMING_DECLINE_COLOR
         } else {
-            0x3e9e62
+            INCOMING_ACCEPT_COLOR
         };
         div()
             .id(id)
@@ -181,6 +192,14 @@ impl Render for IncomingCallNotificationView {
             progress
         };
         let locale = self.locale;
+        let (offset_x, offset_y) = if reduced || cfg!(target_os = "macos") {
+            (0., 0.)
+        } else {
+            crate::ui::windowing::notification_policy::resolve_system_position(cx.compositor_name())
+                .position
+                .custom_surface_fallback()
+                .entry_offset(14. * (1. - opacity))
+        };
         let private = self.data.caller_name.trim().is_empty();
         let name = if private {
             tr(locale, "incoming.callerUnknown", "Chamada recebida").to_string()
@@ -247,7 +266,7 @@ impl Render for IncomingCallNotificationView {
                 div().child(initials).into_any_element()
             });
         let background = match self.surface.backdrop {
-            IncomingBackdrop::Solid => rgba(0x1f1f1fff),
+            IncomingBackdrop::Solid => rgb(INCOMING_SOLID_BG).into(),
             IncomingBackdrop::Blur => rgba(0x2422318f),
             IncomingBackdrop::LiquidGlass => rgba(0x17151f40),
         };
@@ -260,6 +279,8 @@ impl Render for IncomingCallNotificationView {
                     .id("incoming-call-notification")
                     .size_full()
                     .relative()
+                    .left(px(offset_x))
+                    .top(px(offset_y))
                     .rounded(px(20.))
                     .overflow_hidden()
                     .bg(background)

@@ -20,6 +20,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(debug_assertions)]
+use std::io::Write as _;
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicU64;
+
 use crossbeam_queue::ArrayQueue;
 use superiorteams_media_application::ports::{
     video_codec::{
@@ -996,6 +1001,8 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
     }
 
     fn encode(&mut self, frame: &VideoFrame) -> Result<(), VideoIoError> {
+        #[cfg(debug_assertions)]
+        let encode_started = std::time::Instant::now();
         let has_active_effects = self
             .video_processor
             .as_ref()
@@ -1037,6 +1044,8 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
         self.encoder
             .submit_video_frame(&processed)
             .map_err(|error| VideoIoError::Adapter(error.to_string()))?;
+        #[cfg(debug_assertions)]
+        capture_segmentation_encoder_input(&processed, encode_started.elapsed().as_micros() as u64);
         self.latest_processed_frame = Some(processed);
         Ok(())
     }
@@ -1061,14 +1070,82 @@ impl RealtimeVideoEncoder for LinuxRealtimeEncoder {
     }
 }
 
-/// Neural segmentation adapters consume CPU pixels. Camera and portal sources
-/// may instead expose a leased native frame, so copy those mapped planes into
-/// a bounded BGRA frame only while effects are active. The no-effects path
-/// keeps the original native frame and its zero-copy codec route.
+#[cfg(debug_assertions)]
+fn capture_segmentation_encoder_input(frame: &VideoFrame, encode_total_us: u64) {
+    static CAPTURED: AtomicU64 = AtomicU64::new(0);
+    let Some(directory) = std::env::var_os("SUPERIOR_SEGMENTATION_DIAGNOSTICS_DIR") else {
+        return;
+    };
+    if CAPTURED.fetch_add(1, Ordering::Relaxed) >= 30 {
+        return;
+    }
+    let Some(bytes) = frame.cpu_bytes() else {
+        return;
+    };
+    let directory = PathBuf::from(directory);
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let meta = frame.metadata();
+    let effective_fps = if encode_total_us == 0 {
+        0.0
+    } else {
+        1_000_000.0 / encode_total_us as f64
+    };
+    let timing_path = directory.join("encoder-timings.csv");
+    let needs_header = !timing_path.exists();
+    if let Ok(mut timing) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(timing_path)
+    {
+        if needs_header {
+            let _ = writeln!(
+                timing,
+                "sequence,timestamp_ns,encode_total_us,encoder_input_bytes,encode_throughput_fps"
+            );
+        }
+        let _ = writeln!(
+            timing,
+            "{},{},{},{},{effective_fps:.2}",
+            meta.sequence,
+            meta.timestamp_ns,
+            encode_total_us,
+            bytes.len(),
+        );
+    }
+    let stem = format!("{:020}-10-encoder-input", meta.sequence);
+    let _ = std::fs::write(directory.join(format!("{stem}.bin")), bytes);
+    let description = format!(
+        "sequence={}\ntimestamp_ns={}\npixel_format={:?}\nwidth={}\nheight={}\nbit_depth={}\ncolorimetry={:?}\nplanes={:?}\n",
+        meta.sequence,
+        meta.timestamp_ns,
+        meta.format.pixel_format,
+        meta.format.width,
+        meta.format.height,
+        meta.format.bit_depth,
+        meta.format.colorimetry,
+        meta.format.planes,
+    );
+    let _ = std::fs::write(directory.join(format!("{stem}.meta.txt")), description);
+}
+
+/// Keep existing packed RGB frames. Normalize subsampled or leased camera
+/// planes to BGRA so effects see the same pixels as the Linux preview, only
+/// while effects are active. The no-effects path keeps the original frame.
 fn cpu_frame_for_effects(frame: &VideoFrame) -> Result<VideoFrame, VideoIoError> {
-    if frame.cpu_bytes().is_some() {
+    if frame.cpu_bytes().is_some()
+        && matches!(
+            frame.metadata().format.pixel_format,
+            PixelFormat::Bgra8 | PixelFormat::Rgba8
+        )
+    {
         return Ok(frame.clone());
     }
+    // Feed the effects processor the same canonical RGB pixels used by the
+    // Linux preview adapter. This keeps segmentation and compositing aligned
+    // across NV12/YUYV camera input and avoids interpreting those planes with
+    // a different matrix, range, or chroma phase in the effects crate.
     let preview = copy_linux_frame_for_preview(frame)?;
     let format = bgra_video_format(preview.width, preview.height).map_err(VideoIoError::Adapter)?;
     let mut metadata = frame.metadata().clone();

@@ -5,13 +5,22 @@ use super::*;
 pub(in crate::application::meeting_call) async fn start_local_video_worker(
     kind: LocalVideoKind,
     generation: u64,
+    current_camera_generation: Option<Arc<AtomicU64>>,
     source: VideoSourceId,
     events: mpsc::Sender<LocalVideoEvent>,
     failures: mpsc::UnboundedSender<LocalVideoFailure>,
     media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
 ) -> Result<LocalVideoWorker, String> {
     tokio::task::spawn_blocking(move || {
-        LocalVideoWorker::start(kind, generation, source, events, failures, media_effects)
+        LocalVideoWorker::start(
+            kind,
+            generation,
+            current_camera_generation,
+            source,
+            events,
+            failures,
+            media_effects,
+        )
     })
     .await
     .map_err(|error| error.to_string())?
@@ -19,6 +28,7 @@ pub(in crate::application::meeting_call) async fn start_local_video_worker(
 
 pub(in crate::application::meeting_call) async fn start_local_camera_worker(
     generation: u64,
+    current_camera_generation: Arc<AtomicU64>,
     camera_device_id: Option<&str>,
     events: mpsc::Sender<LocalVideoEvent>,
     failures: mpsc::UnboundedSender<LocalVideoFailure>,
@@ -31,6 +41,7 @@ pub(in crate::application::meeting_call) async fn start_local_camera_worker(
     start_local_video_worker(
         LocalVideoKind::Camera,
         generation,
+        Some(current_camera_generation),
         source,
         events,
         failures,

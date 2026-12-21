@@ -3,7 +3,7 @@
 //! removal, color adjustments, mirror, and auto-framing.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use superiorteams_media_core::frame::{
     PixelFormat, VideoFormat, VideoFrame, VideoFrameMetadata, VideoPlaneLayout,
@@ -29,6 +29,9 @@ pub struct CpuVideoCompositor {
     blur_tmp: Vec<u8>,
     weighted: Vec<[i32; 4]>,
     refined_mask: Vec<u8>,
+    mask_probability_work: Vec<f32>,
+    resized_probability_mask: Vec<f32>,
+    refined_probability_mask: Vec<f32>,
     cached_bg_image: Option<CachedImage>,
     scaled_bg_cache: Option<(u32, u32, Vec<u8>)>,
     smooth_crop: Option<[f32; 3]>,
@@ -42,6 +45,9 @@ impl CpuVideoCompositor {
             blur_tmp: Vec::new(),
             weighted: Vec::new(),
             refined_mask: Vec::new(),
+            mask_probability_work: Vec::new(),
+            resized_probability_mask: Vec::new(),
+            refined_probability_mask: Vec::new(),
             cached_bg_image: None,
             scaled_bg_cache: None,
             smooth_crop: None,
@@ -166,30 +172,99 @@ impl VideoCompositorPort for CpuVideoCompositor {
 
         let rgba_len = w * h * 4;
         self.rgba_work.resize(rgba_len, 0);
+        #[cfg(debug_assertions)]
+        let unpack_started = std::time::Instant::now();
         unpack_to_rgba(src_bytes, fmt, &mut self.rgba_work)?;
+        #[cfg(debug_assertions)]
+        super::diagnostics::record_timing(
+            meta.sequence,
+            "compositor_unpack",
+            unpack_started.elapsed().as_micros() as u64,
+        );
 
         if let Some(m) = mask {
             m.validate()?;
             #[cfg(debug_assertions)]
             let start = std::time::Instant::now();
-            let mask_slice_buf;
-            let raw_mask: &[u8] = if m.width == fmt.width && m.height == fmt.height {
-                &m.data
-            } else {
-                mask_slice_buf = resize_gray(&m.data, m.width, m.height, fmt.width, fmt.height);
-                &mask_slice_buf
-            };
-            self.refined_mask.resize(w * h, 0);
+            let raw_probability_mask: &[f32] =
+                if let Some(probabilities) = m.probabilities.as_deref() {
+                    if m.width == fmt.width && m.height == fmt.height {
+                        probabilities
+                    } else {
+                        resize_probability_mask(
+                            probabilities,
+                            m.width as usize,
+                            m.height as usize,
+                            w,
+                            h,
+                            &mut self.resized_probability_mask,
+                        );
+                        &self.resized_probability_mask
+                    }
+                } else {
+                    self.mask_probability_work.resize(m.data.len(), 0.0);
+                    for (dst, src) in self.mask_probability_work.iter_mut().zip(&m.data) {
+                        *dst = f32::from(*src) / 255.0;
+                    }
+                    if m.width == fmt.width && m.height == fmt.height {
+                        &self.mask_probability_work
+                    } else {
+                        resize_probability_mask(
+                            &self.mask_probability_work,
+                            m.width as usize,
+                            m.height as usize,
+                            w,
+                            h,
+                            &mut self.resized_probability_mask,
+                        );
+                        &self.resized_probability_mask
+                    }
+                };
+            self.refined_probability_mask.resize(w * h, 0.0);
+            let preserve_uncertain_foreground = matches!(&config.background, BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off)
+                && !m.is_alpha_matte;
             if m.is_alpha_matte || crate::blur_disable_joint_bilateral() {
-                self.refined_mask.copy_from_slice(raw_mask);
+                self.refined_probability_mask
+                    .copy_from_slice(raw_probability_mask);
             } else {
-                refine_mask(
-                    raw_mask,
+                refine_probability_mask(
+                    raw_probability_mask,
                     &self.rgba_work,
-                    &mut self.refined_mask,
+                    &mut self.refined_probability_mask,
                     w,
                     h,
                     (w / m.width as usize).clamp(1, 2),
+                    preserve_uncertain_foreground,
+                );
+            }
+            self.refined_mask.resize(w * h, 0);
+            for (dst, src) in self
+                .refined_mask
+                .iter_mut()
+                .zip(&self.refined_probability_mask)
+            {
+                *dst = (src.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            #[cfg(debug_assertions)]
+            {
+                super::diagnostics::capture_probability_mask(
+                    meta.sequence,
+                    "05-mask-spatial-refined",
+                    &self.refined_probability_mask,
+                    fmt.width,
+                    fmt.height,
+                );
+                super::diagnostics::capture_probability_mask(
+                    meta.sequence,
+                    "07-alpha-matte-final",
+                    &self.refined_probability_mask,
+                    fmt.width,
+                    fmt.height,
+                );
+                super::diagnostics::record_timing(
+                    meta.sequence,
+                    "spatial_refinement",
+                    start.elapsed().as_micros() as u64,
                 );
             }
 
@@ -201,17 +276,36 @@ impl VideoCompositorPort for CpuVideoCompositor {
                     self.rgba_bg.resize(rgba_len, 0);
                     self.rgba_bg.copy_from_slice(&self.rgba_work);
                     self.weighted.resize(w * h, [0; 4]);
-                    foreground_aware_separable_blur_rgba(
-                        &mut self.rgba_bg,
-                        &mut self.weighted,
-                        &self.refined_mask,
-                        w,
-                        h,
-                        intensity.radius_px() as usize,
-                    );
+                    let radius = intensity.sigma_px(fmt.width).round() as usize;
+                    for _ in 0..3 {
+                        foreground_aware_separable_blur_rgba(
+                            &mut self.rgba_bg,
+                            &mut self.weighted,
+                            &self.refined_probability_mask,
+                            w,
+                            h,
+                            radius,
+                        );
+                    }
                     #[cfg(debug_assertions)]
                     let blurred = std::time::Instant::now();
-                    composite_rgba_over_bg(&mut self.rgba_work, &self.rgba_bg, &self.refined_mask);
+                    #[cfg(debug_assertions)]
+                    super::diagnostics::record_timing(
+                        meta.sequence,
+                        "background_blur",
+                        blurred.duration_since(refined).as_micros() as u64,
+                    );
+                    composite_rgba_over_bg(
+                        &mut self.rgba_work,
+                        &self.rgba_bg,
+                        &self.refined_probability_mask,
+                    );
+                    #[cfg(debug_assertions)]
+                    super::diagnostics::record_timing(
+                        meta.sequence,
+                        "background_composite",
+                        blurred.elapsed().as_micros() as u64,
+                    );
                     #[cfg(debug_assertions)]
                     if crate::blur_trace() {
                         eprintln!(
@@ -225,7 +319,7 @@ impl VideoCompositorPort for CpuVideoCompositor {
                 BackgroundMode::SolidColor { r, g, b } => {
                     composite_rgba_over_solid(
                         &mut self.rgba_work,
-                        &self.refined_mask,
+                        &self.refined_probability_mask,
                         [*r, *g, *b, 255],
                     );
                 }
@@ -237,7 +331,11 @@ impl VideoCompositorPort for CpuVideoCompositor {
                         bg_copy.extend_from_slice(bg);
                     }
                     if !bg_copy.is_empty() {
-                        composite_rgba_over_bg(&mut self.rgba_work, &bg_copy, &self.refined_mask);
+                        composite_rgba_over_bg(
+                            &mut self.rgba_work,
+                            &bg_copy,
+                            &self.refined_probability_mask,
+                        );
                     }
                 }
                 BackgroundMode::Remove => {
@@ -246,9 +344,9 @@ impl VideoCompositorPort for CpuVideoCompositor {
                         .as_chunks_mut::<4>()
                         .0
                         .iter_mut()
-                        .zip(self.refined_mask.iter())
+                        .zip(self.refined_probability_mask.iter())
                     {
-                        px[3] = alpha;
+                        px[3] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
                     }
                 }
             }
@@ -296,6 +394,9 @@ impl VideoCompositorPort for CpuVideoCompositor {
 
     fn reset(&mut self) {
         self.refined_mask.clear();
+        self.mask_probability_work.clear();
+        self.resized_probability_mask.clear();
+        self.refined_probability_mask.clear();
         self.scaled_bg_cache = None;
         self.smooth_crop = None;
     }
@@ -587,40 +688,95 @@ pub(super) fn pack_from_rgba(
     }
 }
 
-// Joint bilateral refinement only on uncertain pixels. Preserve opaque thin features.
-fn refine_mask(src: &[u8], rgba: &[u8], dst: &mut [u8], w: usize, h: usize, step: usize) {
+// Joint bilateral refinement follows nearby mask probabilities only across
+// RGB-similar pixels. This can recover a low-confidence shoulder edge without
+// expanding the silhouette across a visible foreground/background color edge.
+fn refine_probability_mask(
+    src: &[f32],
+    rgba: &[u8],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    step: usize,
+    preserve_uncertain_foreground: bool,
+) {
     let rgb = rgba.as_chunks::<4>().0;
+    const RADIUS: isize = 2;
+    const DIAMETER: usize = (RADIUS * 2 + 1) as usize;
+    let spatial_sigma = step as f32 * 2.2;
+    let mut spatial_weights = [0.0_f32; DIAMETER * DIAMETER];
+    for dy in -RADIUS..=RADIUS {
+        for dx in -RADIUS..=RADIUS {
+            let offset_x = (dx * step as isize) as f32;
+            let offset_y = (dy * step as isize) as f32;
+            let distance = offset_x * offset_x + offset_y * offset_y;
+            let index = ((dy + RADIUS) as usize) * DIAMETER + (dx + RADIUS) as usize;
+            spatial_weights[index] = (-distance / (2.0 * spatial_sigma * spatial_sigma)).exp();
+        }
+    }
+    let color_weights = color_range_weights();
     for (i, &m) in src.iter().enumerate() {
-        if m <= 12 || m >= 243 {
-            dst[i] = if m <= 12 { 0 } else { 255 };
+        let prior = m.clamp(0.0, 1.0);
+        if prior >= 0.995 {
+            dst[i] = prior;
             continue;
+        }
+        if prior <= 0.005 {
+            let center_x = i % w;
+            let center_y = i / w;
+            let mut nearby_foreground = 0.0_f32;
+            for dy in -1_isize..=1 {
+                let y = center_y.saturating_add_signed(dy).min(h - 1);
+                for dx in -1_isize..=1 {
+                    let x = center_x.saturating_add_signed(dx).min(w - 1);
+                    nearby_foreground = nearby_foreground.max(src[y * w + x]);
+                }
+            }
+            if nearby_foreground <= 0.10 {
+                dst[i] = prior;
+                continue;
+            }
         }
         let mut sum = 0.;
         let mut weight = 0.;
-        for dy in -3isize..=3 {
+        for dy in -RADIUS..=RADIUS {
             let y = (i / w).saturating_add_signed(dy * step as isize).min(h - 1);
-            for dx in -3isize..=3 {
+            for dx in -RADIUS..=RADIUS {
                 let x = (i % w).saturating_add_signed(dx * step as isize).min(w - 1);
                 let j = y * w + x;
-                let mut d = 0.;
+                let mut distance_squared = 0_usize;
                 for c in 0..3 {
-                    let delta = rgb[i][c] as f32 - rgb[j][c] as f32;
-                    d += delta * delta;
+                    let delta = i32::from(rgb[i][c]) - i32::from(rgb[j][c]);
+                    distance_squared += (delta * delta) as usize;
                 }
-                let k = (-(dx * dx + dy * dy) as f32 / (2. * 2.2 * 2.2)
-                    - d / (2. * (0.085 * 255.) * (0.085 * 255.)))
-                    .exp();
-                sum += src[j] as f32 * k;
+                let spatial_index = ((dy + RADIUS) as usize) * DIAMETER + (dx + RADIUS) as usize;
+                let k = spatial_weights[spatial_index] * color_weights[distance_squared];
+                sum += src[j].clamp(0.0, 1.0) * k;
                 weight += k;
             }
         }
-        let prior = f32::from(m) / 255.;
         let foreground = mask_ramp(0.85, 0.95, prior);
-        let background_ceiling = mask_ramp(0.05, 0.25, prior);
-        let alpha =
-            mask_ramp(0.26, 0.74, sum / (255. * weight)).clamp(foreground, background_ceiling);
-        dst[i] = (255. * alpha).round() as u8;
+        let (low, high) = if preserve_uncertain_foreground {
+            (0.10, 0.50)
+        } else {
+            (0.26, 0.74)
+        };
+        let guided_probability = (sum / weight.max(1e-6)).clamp(0.0, 1.0);
+        let alpha = mask_ramp(low, high, guided_probability).max(foreground);
+        dst[i] = alpha.clamp(0.0, 1.0);
     }
+}
+
+fn color_range_weights() -> &'static [f32] {
+    static WEIGHTS: OnceLock<Box<[f32]>> = OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        (0..=3 * 255 * 255)
+            .map(|distance_squared| {
+                (-(distance_squared as f32) / (2.0 * (0.085 * 255.0) * (0.085 * 255.0))).exp()
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
 }
 
 fn mask_ramp(low: f32, high: f32, value: f32) -> f32 {
@@ -633,14 +789,14 @@ fn mask_ramp(low: f32, high: f32, value: f32) -> f32 {
 fn foreground_aware_separable_blur_rgba(
     buf: &mut [u8],
     tmp: &mut [[i32; 4]],
-    mask: &[u8],
+    mask: &[f32],
     w: usize,
     h: usize,
     r: usize,
 ) {
     let pixels = buf.as_chunks_mut::<4>().0;
     let sample = |i: usize| {
-        let t = ((mask[i] as f32 / 255. - 0.02) / 0.23).clamp(0., 1.);
+        let t = ((mask[i] - 0.02) / 0.23).clamp(0., 1.);
         let weight = (255. * (1. - t * t * (3. - 2. * t))).round() as i32;
         let [r, g, b, _] = pixels[i];
         [
@@ -741,7 +897,7 @@ fn separable_box_blur_rgba(buf: &mut [u8], tmp: &mut [u8], w: usize, h: usize, r
     }
 }
 
-fn composite_rgba_over_bg(fg: &mut [u8], bg: &[u8], mask: &[u8]) {
+fn composite_rgba_over_bg(fg: &mut [u8], bg: &[u8], mask: &[f32]) {
     for ((f, b), &m) in fg
         .as_chunks_mut::<4>()
         .0
@@ -749,21 +905,23 @@ fn composite_rgba_over_bg(fg: &mut [u8], bg: &[u8], mask: &[u8]) {
         .zip(bg.as_chunks::<4>().0.iter())
         .zip(mask.iter())
     {
-        let a = m as u16;
-        let inv = 255 - a;
-        f[0] = ((f[0] as u16 * a + b[0] as u16 * inv) / 255) as u8;
-        f[1] = ((f[1] as u16 * a + b[1] as u16 * inv) / 255) as u8;
-        f[2] = ((f[2] as u16 * a + b[2] as u16 * inv) / 255) as u8;
+        let a = m.clamp(0.0, 1.0);
+        for channel in 0..3 {
+            f[channel] = (f32::from(f[channel]) * a + f32::from(b[channel]) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
-fn composite_rgba_over_solid(fg: &mut [u8], mask: &[u8], solid: [u8; 4]) {
+fn composite_rgba_over_solid(fg: &mut [u8], mask: &[f32], solid: [u8; 4]) {
     for (f, &m) in fg.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter()) {
-        let a = m as u16;
-        let inv = 255 - a;
-        f[0] = ((f[0] as u16 * a + solid[0] as u16 * inv) / 255) as u8;
-        f[1] = ((f[1] as u16 * a + solid[1] as u16 * inv) / 255) as u8;
-        f[2] = ((f[2] as u16 * a + solid[2] as u16 * inv) / 255) as u8;
+        let a = m.clamp(0.0, 1.0);
+        for channel in 0..3 {
+            f[channel] = (f32::from(f[channel]) * a + f32::from(solid[channel]) * (1.0 - a))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -965,7 +1123,36 @@ fn resize_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     out
 }
 
-fn resize_gray(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
-    let src = image::GrayImage::from_raw(sw, sh, src.to_vec()).expect("validated mask");
-    image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle).into_raw()
+fn resize_probability_mask(
+    src: &[f32],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    dst: &mut Vec<f32>,
+) {
+    debug_assert_eq!(src.len(), sw * sh);
+    dst.resize(dw * dh, 0.0);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+            let p00 = src[y0 * sw + x0];
+            let p10 = src[y0 * sw + x1];
+            let p01 = src[y1 * sw + x0];
+            let p11 = src[y1 * sw + x1];
+            let top = p00 + (p10 - p00) * tx;
+            let bottom = p01 + (p11 - p01) * tx;
+            dst[y * dw + x] = (top + (bottom - top) * ty).clamp(0.0, 1.0);
+        }
+    }
 }

@@ -10,7 +10,13 @@ pub mod wgpu_compositor;
 pub mod wgpu_segmentation;
 
 #[cfg(debug_assertions)]
+pub(crate) mod diagnostics;
+#[cfg(debug_assertions)]
 mod inspection;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "linux-cuda-matting"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "linux-cuda-matting"
+))]
 pub mod cuda_matting;

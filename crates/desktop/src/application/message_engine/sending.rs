@@ -175,6 +175,19 @@ impl<R: MessageRemote> MessageEngine<R> {
     ) -> Result<Message, AppError> {
         use crate::domain::message_content::OutgoingBlock;
         use base64::Engine as _;
+        let blocks = blocks
+            .into_iter()
+            .map(|block| match block {
+                OutgoingBlock::Code { language, code } => {
+                    let (language, code) =
+                        crate::domain::message_content::normalize_automatic_code_block(
+                            &language, &code,
+                        );
+                    OutgoingBlock::Code { language, code }
+                }
+                block => block,
+            })
+            .collect::<Vec<_>>();
         if blocks.is_empty() || blocks.len() > 64 {
             return Err(AppError::new(
                 "message_content_invalid",

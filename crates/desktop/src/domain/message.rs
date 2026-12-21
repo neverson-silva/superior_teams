@@ -160,19 +160,24 @@ pub struct ChatTab {
 }
 
 pub fn same_user(left: &str, right: &str) -> bool {
-    fn strip_org_id(id: &str) -> &str {
+    fn strip_mri_prefix(id: &str) -> &str {
         let id = id.trim();
         if id
             .get(..8)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("8:orgid:"))
         {
             &id[8..]
+        } else if id
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("8:live:"))
+        {
+            &id[7..]
         } else {
             id
         }
     }
-    let left = strip_org_id(left);
-    let right = strip_org_id(right);
+    let left = strip_mri_prefix(left);
+    let right = strip_mri_prefix(right);
     !left.is_empty() && left.eq_ignore_ascii_case(right)
 }
 

@@ -59,6 +59,7 @@ impl PersonSegmentationPort for CpuHeuristicSegmenter {
             height: h,
             timestamp_ns: meta.timestamp_ns,
             data,
+            probabilities: None,
         })
     }
 

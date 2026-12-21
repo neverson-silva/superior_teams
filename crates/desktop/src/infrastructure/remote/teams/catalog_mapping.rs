@@ -230,14 +230,21 @@ fn conversation_route_index(segments: &[String]) -> Option<usize> {
     })
 }
 
-pub(super) fn chat_service_messages_route(chat_id: &str) -> Result<String, AppError> {
-    let mut url = Url::parse(CHAT_SERVICE_ROOT)
+pub(super) fn chat_service_messages_route_with_root(
+    root: &str,
+    chat_id: &str,
+) -> Result<String, AppError> {
+    let mut url = Url::parse(root)
         .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
     url.path_segments_mut()
         .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?
         .push(chat_id)
         .push("messages");
     Ok(url.to_string())
+}
+
+pub(super) fn chat_service_messages_route(chat_id: &str) -> Result<String, AppError> {
+    chat_service_messages_route_with_root(CHAT_SERVICE_ROOT, chat_id)
 }
 
 pub(super) fn direct_chat_peer(chat_id: &str, current_user_id: &str) -> Option<String> {

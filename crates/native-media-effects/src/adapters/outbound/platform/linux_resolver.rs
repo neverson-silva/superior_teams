@@ -19,7 +19,9 @@ use superiorteams_media_core::frame::{
 use crate::adapters::outbound::video::cpu_compositor::CpuVideoCompositor;
 use crate::adapters::outbound::video::neural_segmentation::TractNeuralSegmenter;
 use crate::adapters::outbound::video::wgpu_compositor::{WgpuAdapterSelector, WgpuVideoCompositor};
-use crate::application::ports::outbound::{PersonSegmentationPort, SegmentationMask, VideoCompositorPort};
+use crate::application::ports::outbound::{
+    PersonSegmentationPort, SegmentationMask, VideoCompositorPort,
+};
 use crate::domain::capabilities::{
     HardwareCapabilityPlan, HardwareDeviceInfo, HardwareDeviceKind, HardwareOperation,
     OperationValidationState, resolve_capability_plan,
@@ -77,6 +79,7 @@ fn synthetic_mask(width: u32, height: u32) -> SegmentationMask {
         height,
         timestamp_ns: 0,
         data: vec![200_u8; (width as usize) * (height as usize)],
+        probabilities: None,
         is_alpha_matte: false,
     }
 }
@@ -97,8 +100,8 @@ fn probe_npu_device() -> Option<HardwareDeviceInfo> {
     #[cfg(feature = "linux-openvino")]
     {
         let init_started = Instant::now();
-        match crate::adapters::outbound::video::openvino_segmentation::OpenVinoNpuSegmenter::try_new()
-        {
+        match crate::adapters::outbound::video::openvino_segmentation::OpenVinoNpuSegmenter::try_new(
+        ) {
             Ok(mut segmenter) => {
                 let init_ms = init_started.elapsed().as_secs_f64() * 1000.0;
                 let frame = synthetic_rgba_frame(320, 180, 1);
@@ -353,7 +356,9 @@ fn probe_vulkan_gpu_devices() -> Vec<HardwareDeviceInfo> {
             kind,
             vendor_id: info.vendor,
             device_id: info.device,
-            driver: format!("{} {}", info.driver, info.driver_info).trim().to_owned(),
+            driver: format!("{} {}", info.driver, info.driver_info)
+                .trim()
+                .to_owned(),
             supports_dma_buf: Path::new("/dev/dri").exists(),
             capabilities,
         });

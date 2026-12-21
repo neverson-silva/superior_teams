@@ -493,13 +493,7 @@ impl MeetingCall {
                     if speaking_activity.clear(&local_participant_id) {
                         self.set_participant_speaking(&local_participant_id, false, &updates);
                     }
-                    let _ = updates.send(MeetingCallUpdate {
-                        kind: "mediaState".into(),
-                        data: json!({
-                            "microphoneEnabled": false,
-                            "cameraEnabled": local_camera_enabled,
-                        }),
-                    });
+                    self.publish_local_media_state(*local_camera_enabled, &updates);
                 }
                 if enabled && voice_worker.is_none() {
                     crate::startup_trace::meeting_event(
@@ -596,75 +590,33 @@ impl MeetingCall {
                     self.camera_enabled = true;
                     *local_camera_rtp_enabled = false;
                     if rtc_connected && !*local_camera_enabled {
-                        if let Some((_, generation)) = *camera_capture_pending {
-                            *camera_capture_pending = Some((revision, generation));
-                        } else {
-                            *local_camera_generation = local_camera_generation.wrapping_add(1);
-                            let generation = *local_camera_generation;
-                            *camera_capture_pending = Some((revision, generation));
-                            spawn_camera_capture(
-                                revision,
-                                generation,
-                                self.camera_device_id.clone(),
-                                (*video_events_tx).clone(),
-                                (*video_failures_tx).clone(),
-                                media_effects.clone(),
-                                (*media_control_tx).clone(),
-                            );
-                            // Start signaling negotiation in parallel with opening the
-                            // local camera device so we don't pay capture + HTTP RTT serially.
-                            match self.camera_direction_request(true) {
-                                Ok((url, body, mid, request_id)) => spawn_camera_direction_request(
-                                    revision,
-                                    generation,
-                                    true,
-                                    request_id,
-                                    mid,
-                                    self.auth.clone(),
-                                    url,
-                                    body,
-                                    (*media_control_tx).clone(),
-                                ),
-                                Err(error) => {
-                                    let _ = media_control_tx.send(
-                                        MeetingMediaControlResult::CameraDirection {
-                                            revision,
-                                            generation,
-                                            enabled: true,
-                                            request_id: 0,
-                                            mid: String::new(),
-                                            result: Err(error),
-                                        },
-                                    );
-                                }
-                            }
-                        }
+                        *local_camera_generation = local_camera_generation.wrapping_add(1);
+                        let generation = *local_camera_generation;
+                        *camera_capture_pending = Some((revision, generation));
+                        spawn_camera_capture(
+                            revision,
+                            generation,
+                            camera_rtp_generation,
+                            None,
+                            self.camera_device_id.clone(),
+                            (*video_events_tx).clone(),
+                            (*video_failures_tx).clone(),
+                            media_effects.clone(),
+                            (*media_control_tx).clone(),
+                        );
+                        self.request_camera_direction_update(
+                            revision,
+                            generation,
+                            true,
+                            media_control_tx,
+                        );
                     } else if *local_camera_enabled {
-                        match self.camera_direction_request(true) {
-                            Ok((url, body, mid, request_id)) => spawn_camera_direction_request(
-                                revision,
-                                *local_camera_generation,
-                                true,
-                                request_id,
-                                mid,
-                                self.auth.clone(),
-                                url,
-                                body,
-                                (*media_control_tx).clone(),
-                            ),
-                            Err(error) => {
-                                let _ = media_control_tx.send(
-                                    MeetingMediaControlResult::CameraDirection {
-                                        revision,
-                                        generation: *local_camera_generation,
-                                        enabled: true,
-                                        request_id: 0,
-                                        mid: String::new(),
-                                        result: Err(error),
-                                    },
-                                );
-                            }
-                        }
+                        self.request_camera_direction_update(
+                            revision,
+                            *local_camera_generation,
+                            true,
+                            media_control_tx,
+                        );
                     }
                 } else {
                     camera_rtp_gate.store(false, Ordering::Release);
@@ -681,44 +633,19 @@ impl MeetingCall {
                         *local_camera_enabled = false;
                     }
                     if rtc_connected && (was_requested || had_capture_pending) {
-                        match self.camera_direction_request(false) {
-                            Ok((url, body, mid, request_id)) => spawn_camera_direction_request(
-                                revision,
-                                *local_camera_generation,
-                                false,
-                                request_id,
-                                mid,
-                                self.auth.clone(),
-                                url,
-                                body,
-                                (*media_control_tx).clone(),
-                            ),
-                            Err(error) => {
-                                let _ = media_control_tx.send(
-                                    MeetingMediaControlResult::CameraDirection {
-                                        revision,
-                                        generation: *local_camera_generation,
-                                        enabled: false,
-                                        request_id: 0,
-                                        mid: String::new(),
-                                        result: Err(error),
-                                    },
-                                );
-                            }
-                        }
+                        self.request_camera_direction_update(
+                            revision,
+                            *local_camera_generation,
+                            false,
+                            media_control_tx,
+                        );
                     }
                 }
                 self.set_local_camera_enabled(*local_camera_enabled, &updates);
                 if !*local_camera_enabled {
                     updates.remove_participant_video_frame(&local_participant_id);
                 }
-                let _ = updates.send(MeetingCallUpdate {
-                    kind: "mediaState".into(),
-                    data: json!({
-                        "microphoneEnabled": self.microphone_enabled,
-                        "cameraEnabled": local_camera_enabled,
-                    }),
-                });
+                self.publish_local_media_state(*local_camera_enabled, &updates);
             }
             Some(MeetingCallCommand::SendReaction(kind, skin_tone)) => {
                 match self.send_reaction_request(kind, skin_tone) {
@@ -840,6 +767,7 @@ impl MeetingCall {
                 let result = start_local_video_worker(
                     LocalVideoKind::Screen,
                     *local_screen_generation,
+                    None,
                     source,
                     (*video_events_tx).clone(),
                     (*video_failures_tx).clone(),

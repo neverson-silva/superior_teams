@@ -1,0 +1,7 @@
+{
+  "uuid": "banner-region@superiorteams.com",
+  "name": "Superior Teams Banner Region",
+  "description": "Shares the GNOME banner region and fullscreen state with local applications.",
+  "shell-version": ["48", "49", "50", "51"],
+  "version": 1
+}

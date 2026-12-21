@@ -5,6 +5,7 @@
 )]
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "dev-profiling")]
 macro_rules! notification_profile {
@@ -80,6 +81,12 @@ pub(crate) enum Target {
         title: String,
     },
     Call(String),
+    #[cfg(target_os = "linux")]
+    IncomingCallTest(String),
+    #[cfg(target_os = "linux")]
+    Meeting(String),
+    #[cfg(target_os = "linux")]
+    Test,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,16 +147,27 @@ pub(crate) enum DesktopEvent {
     CustomFailed(String),
     /// The optional XWayland renderer could not create or place its window.
     CustomUnavailable(String),
+    #[cfg(target_os = "linux")]
+    GnomeFinished(String),
+    #[cfg(target_os = "linux")]
+    GnomeDraftChanged {
+        id: String,
+        in_progress: bool,
+    },
 }
 
 const STACK_LIMIT: usize = 3;
 const QUEUE_LIMIT: usize = 64;
 const HISTORY_LIMIT: usize = 256;
+pub(crate) const GNOME_BANNER_MAX_AGE: Duration = Duration::from_secs(35);
+const GNOME_QUEUE_LIMIT: usize = 16;
+const GNOME_GROUP_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct NotificationQueue {
-    waiting: VecDeque<(Notice, Target)>,
+    waiting: VecDeque<(Notice, Target, Instant)>,
     visible: Vec<String>,
+    gnome_slot: Option<String>,
     history: VecDeque<String>,
     targets: HashMap<String, Target>,
     unread: HashMap<String, String>,
@@ -157,31 +175,47 @@ pub(crate) struct NotificationQueue {
 
 impl NotificationQueue {
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
-    pub fn push(&mut self, notice: Notice, target: Target) {
+    pub fn push(&mut self, notice: Notice, target: Target, gnome: bool) -> Option<String> {
         #[cfg(feature = "dev-profiling")]
         let waiting_before = self.waiting.len();
         #[cfg(feature = "dev-profiling")]
         let category = if notice.call { "call" } else { "message" };
-        #[cfg(feature = "dev-profiling")]
-        let dropped_oldest = self.waiting.len() == QUEUE_LIMIT;
-        if self.waiting.len() == QUEUE_LIMIT {
-            self.waiting.pop_front();
+        let now = Instant::now();
+        if gnome
+            && let Target::Message { chat_id, .. } = &target
+            && let Some(item) = self.waiting.iter_mut().rev().find(|(_, queued_target, received)| {
+                now.duration_since(*received) <= GNOME_GROUP_WINDOW
+                    && matches!(queued_target, Target::Message { chat_id: queued_chat, .. } if queued_chat == chat_id)
+            })
+        {
+            // Only pending banners can be replaced. The latest notice and its
+            // action target travel together, including the actual sender.
+            return Some(std::mem::replace(item, (notice, target, now)).0.id);
         }
-        self.waiting.push_back((notice, target));
+        let limit = if gnome {
+            GNOME_QUEUE_LIMIT
+        } else {
+            QUEUE_LIMIT
+        };
+        let dropped = (self.waiting.len() >= limit)
+            .then(|| self.waiting.pop_front())
+            .flatten();
+        self.waiting.push_back((notice, target, now));
         notification_profile!(
             debug,
             stage = "notification_queued",
             category,
             waiting_before,
             waiting_after = self.waiting.len(),
-            dropped_oldest,
+            dropped_oldest = dropped.is_some(),
             "desktop notification queued"
         );
+        dropped.map(|(dropped, _, _)| dropped.id)
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
-    pub fn next(&mut self) -> Option<(Notice, Option<String>)> {
-        if self.visible.len() >= STACK_LIMIT {
+    pub fn next(&mut self, gnome: bool) -> Option<(Notice, Option<String>, Duration)> {
+        if (gnome && self.gnome_slot.is_some()) || (!gnome && self.visible.len() >= STACK_LIMIT) {
             notification_profile!(
                 debug,
                 stage = "notification_presented",
@@ -192,7 +226,7 @@ impl NotificationQueue {
             );
             return None;
         }
-        let (notice, target) = match self.waiting.pop_front() {
+        let (notice, target, received) = match self.waiting.pop_front() {
             Some(item) => item,
             None => {
                 notification_profile!(
@@ -206,6 +240,9 @@ impl NotificationQueue {
             }
         };
         self.visible.push(notice.id.clone());
+        if gnome {
+            self.gnome_slot = Some(notice.id.clone());
+        }
         let evicted = self.remember(notice.id.clone(), target);
         notification_profile!(
             debug,
@@ -216,9 +253,36 @@ impl NotificationQueue {
             history_eviction = evicted.is_some(),
             "desktop notification selected for display"
         );
-        Some((notice, evicted))
+        Some((notice, evicted, received.elapsed()))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn expire_gnome_banners(&mut self, now: Instant) -> Vec<String> {
+        let mut expired = Vec::new();
+        self.waiting.retain(|(notice, _, received)| {
+            if now.duration_since(*received) < GNOME_BANNER_MAX_AGE {
+                return true;
+            }
+            expired.push(notice.id.clone());
+            false
+        });
+        expired
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn gnome_slot(&self) -> Option<&str> {
+        self.gnome_slot.as_deref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn finish_gnome(&mut self, id: &str) -> bool {
+        if self.gnome_slot() != Some(id) {
+            return false;
+        }
+        self.gnome_slot = None;
+        self.release_slot(id);
+        true
+    }
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub fn remember(&mut self, id: String, target: Target) -> Option<String> {
         self.targets.insert(id.clone(), target);
@@ -289,6 +353,7 @@ impl NotificationQueue {
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub fn remove(&mut self, id: &str) {
+        self.waiting.retain(|(notice, _, _)| notice.id != id);
         self.release_slot(id);
         self.history.retain(|item| item != id);
         self.targets.remove(id);
@@ -303,17 +368,17 @@ impl NotificationQueue {
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
-    pub fn read_chat(&mut self, chat: &str) -> Vec<String> {
+    pub fn read_chat(&mut self, chat: &str, protected: Option<&str>) -> Vec<String> {
         let waiting_before = self.waiting.len();
         let unread_before = self.unread.len();
         let for_chat =
             |target: &Target| matches!(target, Target::Message { chat_id, .. } if chat_id == chat);
-        self.waiting.retain(|(_, target)| !for_chat(target));
+        self.waiting.retain(|(_, target, _)| !for_chat(target));
         self.unread.retain(|_, chat_id| chat_id != chat);
         let ids: Vec<_> = self
             .targets
             .iter()
-            .filter(|(_, target)| for_chat(target))
+            .filter(|(id, target)| Some(id.as_str()) != protected && for_chat(target))
             .map(|(id, _)| id.clone())
             .collect();
         for id in &ids {
@@ -332,9 +397,14 @@ impl NotificationQueue {
         ids
     }
 
+    pub fn clear_pending_messages(&mut self) {
+        self.waiting
+            .retain(|(_, target, _)| !matches!(target, Target::Message { .. }));
+    }
+
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
     pub fn clear_messages(&mut self) -> Vec<String> {
-        self.waiting.clear();
+        self.clear_pending_messages();
         let ids: Vec<_> = self
             .targets
             .iter()
@@ -367,7 +437,10 @@ impl NotificationQueue {
             unread = self.unread.len(),
             "notification state reset"
         );
-        *self = Self::default();
+        *self = Self {
+            gnome_slot: self.gnome_slot.take(),
+            ..Self::default()
+        };
         ids
     }
 }

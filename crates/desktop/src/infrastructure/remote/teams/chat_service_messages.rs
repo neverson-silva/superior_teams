@@ -28,26 +28,25 @@ impl StartupData {
         let mut next_refresh_claims: Option<Option<String>> = None;
         let mut refreshed = false;
         let mut throttles = 0;
+        let origin = super::transport::transport_origin(self.auth.account_kind());
         let response = loop {
-            let token = if let Some(claims) = next_refresh_claims.take() {
-                self.auth
-                    .refresh_access_token_with_claims(
-                        CHAT_SERVICE_RESOURCE,
-                        CHAT_SERVICE_SCOPE,
-                        claims.as_deref(),
-                    )
-                    .await
-            } else {
-                self.auth
-                    .access_token(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE)
-                    .await
-            }
+            let (force_refresh, claims) = match next_refresh_claims.take() {
+                Some(claims) => (true, claims),
+                None => (false, None),
+            };
+            let credential = super::transport::acquire_transport_credential(
+                &self.auth,
+                &self.authz_cache,
+                CHAT_SERVICE_RESOURCE,
+                CHAT_SERVICE_SCOPE,
+                force_refresh,
+                claims.as_deref(),
+            )
+            .await
             .map_err(auth_app_error)?;
-            let mut request = self
-                .http
-                .request(method.clone(), url)
-                .bearer_auth(token)
-                .header("Origin", CHAT_SERVICE_ORIGIN)
+            let mut request = credential
+                .apply_to_chat_request(self.http.request(method.clone(), url))
+                .header("Origin", origin)
                 .header("Accept", "application/json");
             if let Some(payload) = payload.as_ref() {
                 request = request.json(payload);

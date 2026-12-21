@@ -195,8 +195,12 @@ fn is_backend_candidate(
     if capabilities.os == TargetOs::Linux
         && workload == WorkloadKind::VideoAiSegmentation
         && backend == HardwareBackend::Cuda
-        && capabilities.detected_backends.contains(&HardwareBackend::Cuda)
-        && capabilities.compiled_features.contains(&"linux-cuda-matting")
+        && capabilities
+            .detected_backends
+            .contains(&HardwareBackend::Cuda)
+        && capabilities
+            .compiled_features
+            .contains(&"linux-cuda-matting")
     {
         return true;
     }

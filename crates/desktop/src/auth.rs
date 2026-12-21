@@ -26,13 +26,19 @@ use sha2::Digest as _;
 use tokio::sync::{Mutex, RwLock, oneshot, watch};
 use url::Url;
 
-pub(crate) const CLIENT_ID: &str = "1fec8e78-bce4-4aaf-ab1b-5451cc387264";
-const TENANT: &str = "common";
+#[cfg(test)]
+use crate::domain::account::WORK_INITIAL_SCOPE;
+use crate::domain::account::{
+    AccountAuthConfig, AccountCapabilities, AccountKind, DEFAULT_PROFILE_ID, OAUTH_REDIRECT_URI,
+    WORK_CLIENT_ID, normalize_profile_id,
+};
+
+pub(crate) const CLIENT_ID: &str = WORK_CLIENT_ID;
 const GRAPH_CUSTOM_EMOJI_SCOPE: &str = "TeamworkCustomEmoji.Read";
-const INITIAL_SCOPE: &str = "https://api.spaces.skype.com/.default https://graph.microsoft.com/TeamworkCustomEmoji.Read offline_access";
+#[cfg(test)]
+const INITIAL_SCOPE: &str = WORK_INITIAL_SCOPE;
 const CALLBACK_TTL: Duration = Duration::from_secs(10 * 60);
-pub(crate) const REDIRECT_URI: &str =
-    "https://login.microsoftonline.com/common/oauth2/nativeclient";
+pub(crate) const REDIRECT_URI: &str = OAUTH_REDIRECT_URI;
 // Keep the in-development GPUI login separate from the Qt application's
 // Keychain/credential entry so the migrated UI can exercise a fresh sign-in.
 // Deliberately switch this namespace only at the Qt-to-GPUI release cutover.
@@ -132,7 +138,8 @@ struct EmbeddedClient<'a> {
 #[derive(Clone)]
 pub struct AuthService {
     http: reqwest::Client,
-    token_endpoint: String,
+    auth_config: Arc<std::sync::RwLock<AccountAuthConfig>>,
+    token_endpoint_override: Option<String>,
     credentials: Arc<dyn RefreshTokenStore>,
     pending: Arc<Mutex<Option<PendingLogin>>>,
     tokens: Arc<TokenCache>,
@@ -151,22 +158,39 @@ struct SystemRefreshTokenStore;
 
 impl RefreshTokenStore for SystemRefreshTokenStore {
     fn load(&self) -> Result<Option<String>, ()> {
-        let entry = Entry::new(&credential_service(), CREDENTIAL_USER).map_err(|_| ())?;
+        let service = credential_service();
+        let user = refresh_credential_user();
+        let entry = Entry::new(&service, &user).map_err(|_| ())?;
         match entry.get_password() {
             Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring::Error::NoEntry) => {
+                // First boot of a guest-tenant instance can bootstrap read-only
+                // from the parent profile's home refresh token. Rotated tokens
+                // are always persisted exclusively under the tenant-scoped key.
+                if crate::infrastructure::local::instance_tenant().is_some() {
+                    let parent_entry = Entry::new(&service, CREDENTIAL_USER).map_err(|_| ())?;
+                    match parent_entry.get_password() {
+                        Ok(value) => Ok(Some(value)),
+                        Err(keyring::Error::NoEntry) => Ok(None),
+                        Err(_) => Err(()),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
             Err(_) => Err(()),
         }
     }
 
     fn save(&self, value: &str) -> Result<(), ()> {
-        Entry::new(&credential_service(), CREDENTIAL_USER)
+        Entry::new(&credential_service(), &refresh_credential_user())
             .and_then(|entry| entry.set_password(value))
             .map_err(|_| ())
     }
 
     fn delete(&self) -> Result<(), ()> {
-        let entry = Entry::new(&credential_service(), CREDENTIAL_USER).map_err(|_| ())?;
+        let entry =
+            Entry::new(&credential_service(), &refresh_credential_user()).map_err(|_| ())?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(_) => Err(()),
@@ -199,18 +223,63 @@ impl RefreshTokenStore for SystemRefreshTokenStore {
     }
 }
 
-fn credential_service() -> String {
-    match crate::infrastructure::local::instance_profile() {
-        "default" => CREDENTIAL_SERVICE.to_owned(),
-        profile => format!("{CREDENTIAL_SERVICE}.profile.{profile}"),
+fn credential_service_for_profile(profile: &str) -> String {
+    let profile = normalize_profile_id(Some(profile));
+    if profile == DEFAULT_PROFILE_ID {
+        CREDENTIAL_SERVICE.to_owned()
+    } else {
+        format!("{CREDENTIAL_SERVICE}.profile.{profile}")
     }
 }
 
-fn account_credential_user() -> String {
-    crate::infrastructure::local::instance_tenant().map_or_else(
+fn credential_service() -> String {
+    credential_service_for_profile(crate::infrastructure::local::instance_profile())
+}
+
+fn refresh_credential_user_for_tenant(tenant: Option<&str>) -> String {
+    tenant.map_or_else(
+        || CREDENTIAL_USER.to_owned(),
+        |tenant| format!("{CREDENTIAL_USER}.tenant.{tenant}"),
+    )
+}
+
+fn refresh_credential_user() -> String {
+    refresh_credential_user_for_tenant(crate::infrastructure::local::instance_tenant())
+}
+
+fn account_credential_user_for_tenant(tenant: Option<&str>) -> String {
+    tenant.map_or_else(
         || ACCOUNT_CREDENTIAL_USER.to_owned(),
         |tenant| format!("{ACCOUNT_CREDENTIAL_USER}.tenant.{tenant}"),
     )
+}
+
+fn account_credential_user() -> String {
+    account_credential_user_for_tenant(crate::infrastructure::local::instance_tenant())
+}
+
+/// Remove stored OS keyring credentials for a secondary profile (and optional tenant).
+pub(crate) fn delete_profile_credentials(
+    profile_id: &str,
+    tenant_id: Option<&str>,
+) -> Result<(), String> {
+    let service = credential_service_for_profile(profile_id);
+    for user in [
+        refresh_credential_user_for_tenant(tenant_id),
+        account_credential_user_for_tenant(tenant_id),
+    ] {
+        let entry = Entry::new(&service, &user)
+            .map_err(|error| format!("não foi possível abrir o cofre seguro: {error}"))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => {}
+            Err(error) => {
+                return Err(format!(
+                    "não foi possível remover a credencial do perfil: {error}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct PendingLogin {
@@ -235,23 +304,69 @@ struct TokenResponse {
 
 impl AuthService {
     pub fn new() -> Self {
-        let endpoint = crate::infrastructure::local::instance_tenant()
-            .map(|tenant| format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"))
-            .unwrap_or_else(token_url);
-        Self::with_dependencies(Arc::new(SystemRefreshTokenStore), endpoint)
+        let auth_config = AccountAuthConfig::for_profile(
+            crate::infrastructure::local::instance_account_kind(),
+            crate::infrastructure::local::instance_tenant(),
+        );
+        Self::with_config(Arc::new(SystemRefreshTokenStore), auth_config, None)
     }
 
+    #[cfg(test)]
     fn with_dependencies(credentials: Arc<dyn RefreshTokenStore>, token_endpoint: String) -> Self {
+        let auth_config = AccountAuthConfig::for_profile(AccountKind::WorkOrSchool, None);
+        Self::with_config(credentials, auth_config, Some(token_endpoint))
+    }
+
+    fn with_config(
+        credentials: Arc<dyn RefreshTokenStore>,
+        auth_config: AccountAuthConfig,
+        token_endpoint_override: Option<String>,
+    ) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
-            token_endpoint,
+            auth_config: Arc::new(std::sync::RwLock::new(auth_config)),
+            token_endpoint_override,
             credentials,
             pending: Arc::new(Mutex::new(None)),
             tokens: Arc::new(TokenCache::default()),
         }
+    }
+
+    fn current_auth_config(&self) -> AccountAuthConfig {
+        self.auth_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn resolved_token_endpoint(&self) -> String {
+        self.token_endpoint_override
+            .clone()
+            .unwrap_or_else(|| self.current_auth_config().token_endpoint())
+    }
+
+    pub fn set_account_kind(&self, kind: AccountKind) {
+        crate::infrastructure::local::set_instance_account_kind(kind);
+        let updated =
+            AccountAuthConfig::for_profile(kind, crate::infrastructure::local::instance_tenant());
+        *self
+            .auth_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = updated;
+        if let Ok(mut tokens) = self.tokens.by_scope.try_write() {
+            tokens.clear();
+        }
+    }
+
+    pub fn account_kind(&self) -> AccountKind {
+        self.current_auth_config().kind
+    }
+
+    pub fn capabilities(&self) -> AccountCapabilities {
+        self.account_kind().capabilities()
     }
 
     #[cfg_attr(feature = "dev-profiling", tracing::instrument(skip_all))]
@@ -362,7 +477,8 @@ impl AuthService {
             });
         }
 
-        let browser_url = authorize_url(&challenge, &state, REDIRECT_URI, prompt);
+        let auth_config = self.current_auth_config();
+        let browser_url = authorize_url(&auth_config, &challenge, &state, prompt);
         let mut refresh_state = self.tokens.refresh_lock.lock().await;
         self.tokens.by_scope.write().await.clear();
         *refresh_state = None;
@@ -491,12 +607,13 @@ impl AuthService {
     ) -> Result<(), AuthError> {
         #[cfg(feature = "dev-profiling")]
         let request_started = Instant::now();
+        let auth_config = self.current_auth_config();
         let response = self
             .http
-            .post(self.token_endpoint.clone())
+            .post(self.resolved_token_endpoint())
             .form(&[
                 ("grant_type", "authorization_code"),
-                ("client_id", CLIENT_ID),
+                ("client_id", auth_config.client_id),
                 ("code", code),
                 ("redirect_uri", redirect_uri),
                 ("code_verifier", verifier),
@@ -695,7 +812,9 @@ impl AuthService {
         self.tokens.by_scope.write().await.clear();
         self.refresh_access_token("https://api.spaces.skype.com", "user_impersonation")
             .await?;
-        self.refresh_access_token(IC3_RESOURCE, IC3_SCOPE).await?;
+        if self.account_kind() == AccountKind::WorkOrSchool {
+            self.refresh_access_token(IC3_RESOURCE, IC3_SCOPE).await?;
+        }
         self.clear_reauth_required();
         eprintln!("[auth] silent_session_recovery outcome=ok");
         Ok(())
@@ -816,18 +935,19 @@ impl AuthService {
                 ));
             }
         };
+        let auth_config = self.current_auth_config();
         let mut form_fields = vec![
             ("grant_type", "refresh_token"),
             (
                 "client_id",
-                embedded_client.map_or(CLIENT_ID, |client| client.client_id),
+                embedded_client.map_or(auth_config.client_id, |client| client.client_id),
             ),
             ("refresh_token", refresh_token.as_str()),
             ("scope", requested_scope.as_str()),
         ];
         if let Some(client) = embedded_client {
             form_fields.extend([
-                ("brk_client_id", CLIENT_ID),
+                ("brk_client_id", auth_config.client_id),
                 ("redirect_uri", client.redirect_uri),
                 ("brk_redirect_uri", client.broker_redirect_uri),
             ]);
@@ -839,7 +959,7 @@ impl AuthService {
         let request_started = Instant::now();
         let response = match self
             .http
-            .post(self.token_endpoint.clone())
+            .post(self.resolved_token_endpoint())
             .form(&form_fields)
             .send_traced()
             .await
@@ -1118,17 +1238,15 @@ fn auth_callback_unexpected() -> AuthError {
     )
 }
 
-fn authorize_url(challenge: &str, state: &str, redirect_uri: &str, prompt: &str) -> String {
-    let mut url = Url::parse(&format!(
-        "https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
-    ))
-    .expect("fixed Microsoft authorize URL is valid");
+fn authorize_url(config: &AccountAuthConfig, challenge: &str, state: &str, prompt: &str) -> String {
+    let mut url =
+        Url::parse(&config.authorize_endpoint()).expect("fixed Microsoft authorize URL is valid");
     url.query_pairs_mut()
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", config.client_id)
         .append_pair("response_type", "code")
-        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("redirect_uri", config.redirect_uri)
         .append_pair("response_mode", "query")
-        .append_pair("scope", INITIAL_SCOPE)
+        .append_pair("scope", config.initial_scope)
         .append_pair("prompt", prompt)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
@@ -1282,10 +1400,6 @@ fn is_interaction_required_token_error(error: Option<&str>, description: Option<
         .iter()
         .any(|aad| desc.contains(aad))
     })
-}
-
-fn token_url() -> String {
-    format!("https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/token")
 }
 
 fn refresh_scope(resource: &str, scope: &str) -> String {

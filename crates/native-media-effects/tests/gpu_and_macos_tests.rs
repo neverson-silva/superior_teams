@@ -180,6 +180,7 @@ fn studio_gpu_blur_has_zero_foreground_halo_bleed_and_replaces_virtual_image_on_
         height: h,
         timestamp_ns: 1_000_000,
         data: mask_data,
+        probabilities: None,
     };
 
     let mut compositor = WgpuVideoCompositor::new();
@@ -193,7 +194,7 @@ fn studio_gpu_blur_has_zero_foreground_halo_bleed_and_replaces_virtual_image_on_
     let b_bytes = blurred.cpu_bytes().unwrap();
 
     // 3 pixels into the navy background right next to the bright red person:
-    // foreground-aware Gaussian bokeh must prevent red halo bleed!
+    // foreground-aware Gaussian blur must prevent red halo bleed!
     let bg_near_edge = (48 * w as usize + (w as usize / 2 + 3)) * 4;
     assert!(
         b_bytes[bg_near_edge] <= 10,
@@ -235,14 +236,14 @@ fn studio_gpu_blur_has_zero_foreground_halo_bleed_and_replaces_virtual_image_on_
 }
 
 #[test]
-fn studio_gpu_wide_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
+fn studio_gpu_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
     use native_media_effects::adapters::outbound::video::wgpu_compositor::WgpuVideoCompositor;
     use native_media_effects::application::ports::outbound::{
         SegmentationMask, VideoCompositorPort,
     };
     use native_media_effects::domain::video::{BackgroundMode, BlurIntensity, VideoEffectsConfig};
 
-    // High-res frame (960x540 -> wide blur stride = 2 active) with bright beige wall (225, 222, 215)
+    // High-res frame with bright beige wall (225, 222, 215)
     // and two dark foreground "fingers" (25, 20, 18) separated by a 16px clear gap.
     let w = 960u32;
     let h = 540u32;
@@ -303,6 +304,7 @@ fn studio_gpu_wide_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
         height: mh,
         timestamp_ns: 1_000_000,
         data: mask_data,
+        probabilities: None,
     };
 
     let mut compositor = WgpuVideoCompositor::new();
@@ -317,7 +319,7 @@ fn studio_gpu_wide_blur_between_dark_fingers_has_zero_dark_halo_bleed() {
     let gap_px = (300 * w as usize + 456) * 4;
     assert!(
         bytes[gap_px] >= 205 && bytes[gap_px + 1] >= 202,
-        "wide blur leaked dark foreground halo into finger gap: RGB=({}, {}, {})",
+        "blur leaked dark foreground halo into finger gap: RGB=({}, {}, {})",
         bytes[gap_px],
         bytes[gap_px + 1],
         bytes[gap_px + 2]
@@ -425,6 +427,7 @@ fn gpu_camera_adjustments_auto_framing_brightness_and_soft_focus_execute_on_gpu(
         height: h,
         timestamp_ns: 1_000_000,
         data: mask_data,
+        probabilities: None,
     };
 
     let mut compositor = WgpuVideoCompositor::new();

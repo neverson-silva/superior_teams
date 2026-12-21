@@ -69,6 +69,7 @@ use crate::ui::{
     },
 };
 
+mod accounts;
 mod backend_sync;
 mod calendar_handlers;
 mod chat;
@@ -79,6 +80,7 @@ mod meeting;
 mod meeting_feedback;
 mod meeting_notification_toast;
 mod modal;
+mod notification_tests;
 mod notifications;
 mod preferences;
 mod projection_calendar;
@@ -89,6 +91,21 @@ mod render;
 mod search;
 mod settings;
 mod windows;
+
+struct AbortTokioTaskOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortTokioTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(super) async fn await_tokio_task<T>(
+    task: tokio::task::JoinHandle<T>,
+) -> Result<T, tokio::task::JoinError> {
+    let _abort_on_drop = AbortTokioTaskOnDrop(task.abort_handle());
+    task.await
+}
 
 #[cfg(debug_assertions)]
 pub(crate) fn run_meeting_feedback_preview() {
@@ -123,6 +140,7 @@ const AUTH_ERROR: i32 = 3;
 
 #[derive(Clone)]
 enum AppIntent {
+    InstanceActivated,
     Navigation(NavigationIntent),
     TopBar(TopBarIntent),
     Tray(TrayAction),
@@ -148,6 +166,9 @@ enum AppIntent {
         call_id: String,
         generation: u64,
         action: crate::domain::incoming_call::IncomingCallAction,
+    },
+    IncomingCallTestAction {
+        id: String,
     },
     MeetingFeedback(MeetingFeedbackAction),
     Meeting(MeetingViewAction),
@@ -204,7 +225,13 @@ struct PendingCalendarDelete {
 pub struct AppRoot {
     backend: AppBackend,
     intent_sender: mpsc::UnboundedSender<AppIntent>,
+    _instance_ipc: Option<crate::infrastructure::local::instance_ipc::InstanceIpcGuard>,
     native_tray: Option<NativeTray>,
+    account_profiles: Vec<crate::domain::account::AccountProfileRecord>,
+    last_window_title: String,
+    last_synced_account_registry_key: String,
+    accounts_settings_feedback: String,
+    accounts_settings_feedback_is_error: bool,
     general_settings: crate::domain::general_settings::GeneralSettings,
     appearance_settings: crate::domain::appearance_settings::AppearanceSettings,
     device_settings: crate::domain::device_settings::DeviceSettings,
@@ -235,6 +262,7 @@ pub struct AppRoot {
     teams_reconnect_in_progress: bool,
     last_incoming_call_json: Arc<str>,
     notifications: notifications::AppNotifications,
+    notification_tests: notification_tests::NotificationTests,
     active_incoming_call: Option<crate::domain::incoming_call::IncomingCallSnapshot>,
     incoming_notification: Option<
         WindowHandle<crate::ui::meeting::incoming_call_notification::IncomingCallNotificationView>,
@@ -379,7 +407,7 @@ pub struct AppRoot {
         Arc<str>,
         Arc<str>,
         bool,
-        bool,
+        (bool, bool),
         bool,
         bool,
         Arc<str>,
@@ -567,6 +595,7 @@ struct BackendSnapshot {
     meeting_screen_share_active: bool,
     meeting_microphone_enabled: bool,
     meeting_camera_enabled: bool,
+    meeting_camera_requested: bool,
     meeting_video_frame: Option<Arc<gpui::RenderImage>>,
     meeting_participant_video_frames: HashMap<String, Arc<gpui::RenderImage>>,
     meeting_camera_preview_state: Arc<str>,
@@ -724,6 +753,30 @@ impl AppRoot {
         general_settings = general_settings.migrate();
         let locale_preference = general_settings.application_language.code().to_owned();
         let locale = locale_from_code(&locale_preference);
+        let ipc_sender = intent_sender.clone();
+        let _instance_ipc = match crate::infrastructure::local::instance_ipc::bind_instance_listener(
+            crate::infrastructure::local::instance_profile(),
+            crate::infrastructure::local::instance_tenant(),
+            move || {
+                let _ = ipc_sender.send(AppIntent::InstanceActivated);
+            },
+        ) {
+            Ok(crate::infrastructure::local::instance_ipc::InstanceBindOutcome::Bound(guard)) => {
+                Some(guard)
+            }
+            Ok(crate::infrastructure::local::instance_ipc::InstanceBindOutcome::AlreadyRunning) => {
+                None
+            }
+            Err(error) => {
+                eprintln!("[accounts] could not bind single-instance IPC listener: {error}");
+                None
+            }
+        };
+        let initial_account_profiles =
+            crate::infrastructure::local::account_registry::local_account_manager().list_profiles(
+                crate::infrastructure::local::instance_profile(),
+                crate::infrastructure::local::instance_account_kind(),
+            );
         let native_tray = if general_settings.show_menu_bar_extension {
             let tray_sender = intent_sender.clone();
             NativeTray::install(locale, move |action| {
@@ -1042,7 +1095,13 @@ impl AppRoot {
         Self {
             backend,
             intent_sender,
+            _instance_ipc,
             native_tray,
+            account_profiles: initial_account_profiles,
+            last_window_title: "Superior Teams".to_owned(),
+            last_synced_account_registry_key: String::new(),
+            accounts_settings_feedback: String::new(),
+            accounts_settings_feedback_is_error: false,
             general_settings,
             appearance_settings,
             device_settings,
@@ -1074,6 +1133,7 @@ impl AppRoot {
             last_incoming_call_json: crate::app_backend::shared_empty_str(),
             notifications: notifications::AppNotifications::new(preferences.notifications, cx),
             active_incoming_call: None,
+            notification_tests: notification_tests::NotificationTests::default(),
             incoming_notification: None,
             incoming_notification_id: None,
             dismissed_incoming_id: None,

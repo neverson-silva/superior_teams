@@ -497,6 +497,7 @@ pub struct MeetingLive {
     waiting_prompt: Option<Entity<MeetingWaitingPrompt>>,
     pub microphone_on: bool,
     pub camera_on: bool,
+    camera_requested: bool,
     pending_camera_toggle: Option<(bool, std::time::Instant)>,
     pub screen_share_active: bool,
     /// Latest decoded remote screen frame converted to a GPUI RenderImage by the presentation adapter.
@@ -1176,6 +1177,7 @@ impl Default for MeetingLive {
             waiting_prompt: None,
             microphone_on: false,
             camera_on: false,
+            camera_requested: false,
             pending_camera_toggle: None,
             screen_share_active: false,
             remote_screen_image: None,
@@ -2044,8 +2046,7 @@ impl MeetingLive {
         self.call_state = state.into();
         self.call_issue = issue.into();
         if self.call_state != "connected"
-            || self.call_issue.contains("meeting_camera_open")
-            || self.call_issue.contains("meeting_camera_start")
+            || self.call_issue.contains("meeting_camera")
             || self.call_issue.contains("meeting_recording_consent")
         {
             self.pending_camera_toggle = None;
@@ -2059,22 +2060,18 @@ impl MeetingLive {
         &mut self,
         microphone_on: bool,
         camera_on: bool,
+        camera_requested: bool,
         screen_share_active: bool,
     ) {
         self.microphone_on = microphone_on;
-        self.camera_on = if let Some((expected, started_at)) = self.pending_camera_toggle {
-            if camera_on == expected
-                || self.call_state != "connected"
-                || started_at.elapsed() >= std::time::Duration::from_millis(1500)
-            {
-                self.pending_camera_toggle = None;
-                camera_on
-            } else {
-                expected
-            }
-        } else {
-            camera_on
-        };
+        self.camera_on = camera_on;
+        self.camera_requested = camera_requested;
+        if self
+            .pending_camera_toggle
+            .is_some_and(|(expected, _)| expected == camera_requested)
+        {
+            self.pending_camera_toggle = None;
+        }
         self.screen_share_active = screen_share_active;
         if !screen_share_active {
             self.remote_screen_image = None;
@@ -2082,6 +2079,11 @@ impl MeetingLive {
                 self.display_mode = MeetingDisplayMode::Gallery;
             }
         }
+    }
+    fn camera_requested(&self) -> bool {
+        self.pending_camera_toggle
+            .filter(|(_, started_at)| started_at.elapsed() < std::time::Duration::from_millis(1500))
+            .map_or(self.camera_requested, |(requested, _)| requested)
     }
     pub fn set_remote_screen_image(&mut self, image: Option<Arc<RenderImage>>) {
         self.remote_screen_image = image;
@@ -2271,7 +2273,7 @@ impl MeetingLive {
         self.sync_waiting_prompt(cx);
     }
 
-    pub fn begin_window_entry(&mut self, camera_on: bool, cx: &mut Context<Self>) {
+    pub fn begin_window_entry(&mut self, camera_requested: bool, cx: &mut Context<Self>) {
         self.live_entry_generation = self.live_entry_generation.wrapping_add(1);
         self.visible = true;
         self.call_state = "starting".into();
@@ -2291,7 +2293,8 @@ impl MeetingLive {
         self.network_stats = None;
         self.remote_screen_image = None;
         self.participant_video_frames.clear();
-        self.camera_on = camera_on;
+        self.camera_on = false;
+        self.camera_requested = camera_requested;
         self.pending_camera_toggle = None;
         self.hand_raised = false;
         self.recording = false;
@@ -4728,7 +4731,11 @@ impl MeetingLive {
             7 => 48.,
             _ => 54.,
         };
-        let label = tr(self.locale, key, fallback);
+        let label = if intent == 1 && !self.camera_on && self.camera_requested() {
+            tr(self.locale, "common.cancel", "Cancelar")
+        } else {
+            tr(self.locale, key, fallback)
+        };
         let control_id = match intent {
             0 => "meeting-live-microphone",
             1 => "meeting-live-camera",
@@ -4804,7 +4811,7 @@ impl MeetingLive {
                                 );
                             }
                             1 => {
-                                let enabled = !this.camera_on;
+                                let enabled = !this.camera_requested();
                                 crate::startup_trace::meeting_event(
                                     "meeting_media_control",
                                     crate::startup_trace::generation(),
@@ -4814,7 +4821,6 @@ impl MeetingLive {
                                         enabled, this.call_state
                                     ),
                                 );
-                                this.camera_on = enabled;
                                 this.pending_camera_toggle =
                                     Some((enabled, std::time::Instant::now()));
                                 this.dismiss_overlay_menus();

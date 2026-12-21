@@ -36,10 +36,32 @@ impl DesktopNotifications {
         notice: &Notice,
         position: NotificationPosition,
         theme: crate::ui::theme::Theme,
+        avatar: Option<String>,
+        test_notice: bool,
         reply_placeholder: &str,
+        incoming_label: &str,
+        dismiss_label: &str,
+        gnome_budget: Option<std::time::Duration>,
     ) -> Result<(), ()> {
-        self.xwayland
-            .show(notice, position, theme, reply_placeholder)
+        self.xwayland.show(
+            notice,
+            position,
+            theme,
+            avatar,
+            test_notice,
+            reply_placeholder,
+            incoming_label,
+            dismiss_label,
+            gnome_budget,
+        )
+    }
+
+    pub fn reply_failed(&self, id: &str, issue: String) {
+        self.xwayland.reply_failed(id, issue);
+    }
+
+    pub fn set_gnome_quiet(&self, quiet: bool) {
+        self.xwayland.set_gnome_quiet(quiet);
     }
 
     pub fn show(&mut self, notice: Notice) {

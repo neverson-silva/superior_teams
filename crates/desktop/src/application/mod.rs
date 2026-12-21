@@ -1,5 +1,6 @@
 //! Business logic adapted from the authorized Tauri application source.
 
+pub mod account_manager;
 pub mod activity_badge;
 pub mod bootstrap;
 pub mod call_report;

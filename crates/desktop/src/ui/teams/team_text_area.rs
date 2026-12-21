@@ -801,6 +801,7 @@ impl TeamTextArea {
                 handler(user_id, display_name, true, position, &mut *cx);
             }
         }
+        cx.notify();
     }
 
     fn on_scroll(&mut self, event: &gpui::ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1245,7 +1246,11 @@ impl Render for TeamTextArea {
             .id(self.id.clone())
             .track_focus(&focus)
             .cursor(if self.enabled {
-                CursorStyle::IBeam
+                if self.hovered_profile.is_some() {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                }
             } else {
                 CursorStyle::Arrow
             })

@@ -7,6 +7,7 @@ use gpui::{
     SharedString, Stateful, Transformation, Window, div, prelude::*, px, rgb, svg,
 };
 
+use crate::domain::account::AccountKind;
 use crate::ui::{
     assets::{asset_path, fluent_icon},
     i18n::{Locale, tr},
@@ -15,6 +16,7 @@ use crate::ui::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthenticationIntent {
+    SelectAccountKind(AccountKind),
     SignIn,
     RestartSignIn,
     Reauthenticate,
@@ -40,6 +42,7 @@ pub struct AuthenticationWindow {
     pub user_code: Option<String>,
     pub verification_uri: Option<String>,
     pub reauth: bool,
+    pub account_kind: AccountKind,
     completed: bool,
     browser: Option<NativeLoginBrowser>,
     browser_pump: Option<gpui::Task<()>>,
@@ -63,6 +66,7 @@ impl AuthenticationWindow {
             user_code: None,
             verification_uri: None,
             reauth: false,
+            account_kind: crate::infrastructure::local::instance_account_kind(),
             completed: false,
             browser: None,
             browser_pump: None,
@@ -494,7 +498,88 @@ impl Render for AuthenticationWindow {
             } else {
                 tr(locale, "startup.signIn", "Continuar com a Microsoft")
             };
-            card.when_some(error, |card, message| {
+            let selected_kind = self.account_kind;
+            let show_kind_picker = !self.reauth;
+            let kind_option = |kind: AccountKind, id: &'static str, title: SharedString| {
+                let active = selected_kind == kind;
+                div()
+                    .id(id)
+                    .flex_1()
+                    .h(px(32.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        theme.color_rgb("startupBrand")
+                    } else {
+                        theme.line
+                    }))
+                    .bg(if active {
+                        theme.color("brandWash")
+                    } else {
+                        theme.color("transparent")
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(rgb(if active {
+                        theme.color_rgb("startupInk")
+                    } else {
+                        theme.color_rgb("startupMuted")
+                    }))
+                    .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.account_kind != kind {
+                            this.account_kind = kind;
+                            this.emit_intent(AuthenticationIntent::SelectAccountKind(kind));
+                            cx.notify();
+                        }
+                    }))
+            };
+            card.when(show_kind_picker, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .mb(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme.color_rgb("startupMuted")))
+                                .child(tr(
+                                    locale,
+                                    "auth.accountKindLabel",
+                                    "Tipo de conta Microsoft",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .gap(px(6.))
+                                .child(kind_option(
+                                    AccountKind::WorkOrSchool,
+                                    "auth-kind-work",
+                                    tr(locale, "accounts.kind.workOrSchool", "Trabalho ou escola"),
+                                ))
+                                .child(kind_option(
+                                    AccountKind::Personal,
+                                    "auth-kind-personal",
+                                    tr(locale, "accounts.kind.personal", "Pessoal"),
+                                )),
+                        ),
+                )
+            })
+            .when_some(error, |card, message| {
                 card.child(
                     div()
                         .w_full()

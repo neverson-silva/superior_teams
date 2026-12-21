@@ -410,6 +410,12 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.close_meeting_toast(cx);
+        #[cfg(target_os = "linux")]
+        if crate::ui::windowing::notification_policy::uses_gnome_banner_queue() {
+            self.active_meeting_toast = Some(reminder.clone());
+            self.show_linux_meeting_notice(reminder, cx);
+            return;
+        }
         self.active_meeting_toast = Some(reminder);
 
         let role = WindowRole::MeetingToast;
@@ -417,6 +423,7 @@ impl AppRoot {
             cx.compositor_name(),
         )
         .position;
+        let position = position.custom_surface_fallback();
         let display = cx
             .displays()
             .into_iter()
@@ -427,7 +434,10 @@ impl AppRoot {
             .as_ref()
             .map(|display| display.visible_bounds())
             .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.))));
-        let dimensions = size(px(328.), px(238.));
+        let dimensions = size(
+            px(meeting_notification_toast::MEETING_TOAST_WIDTH),
+            px(meeting_notification_toast::MEETING_TOAST_HEIGHT),
+        );
         // Meeting reminders still have their own actionable surface. Keep a
         // conservative corner for this surface when the desktop policy is
         // system-managed; ordinary message notifications use the native OS
@@ -530,6 +540,8 @@ impl AppRoot {
             return;
         };
         let title = reminder.title.clone();
+        let is_test = reminder.is_test;
+        let test_id = reminder.notification_id.clone();
         let theme = self.theme;
         let locale = self.locale;
         let intents = self.intent_sender.clone();
@@ -545,12 +557,24 @@ impl AppRoot {
             options,
             fallback_options,
             build,
-            |root, handle, _| root.meeting_toast_window = handle,
+            move |root, handle, cx| {
+                root.meeting_toast_window = handle;
+                if is_test {
+                    root.meeting_notification_test_opened(test_id, handle.is_some(), cx);
+                }
+            },
             cx,
         );
     }
 
     pub(super) fn close_meeting_toast(&mut self, cx: &mut Context<Self>) {
+        self.notification_tests.meeting_timeout = None;
+        #[cfg(target_os = "linux")]
+        if crate::ui::windowing::notification_policy::uses_gnome_banner_queue()
+            && let Some(notice) = self.active_meeting_toast.take()
+        {
+            self.close_linux_notification(&notice.notification_id, cx);
+        }
         self.cancel_window_open(WindowRole::MeetingToast);
         self.active_meeting_toast = None;
         if let Some(window) = self.meeting_toast_window.take() {
@@ -819,9 +843,13 @@ impl AppRoot {
                         "existing_window=false",
                     );
                     if let Some(main_window) = root.main_window {
+                        let title = root.last_window_title.clone();
                         cx.defer(move |cx| {
                             cx.activate(true);
-                            let _ = main_window.update(cx, |_, window, _| window.activate_window());
+                            let _ = main_window.update(cx, |_, window, _| {
+                                window.set_window_title(&title);
+                                window.activate_window();
+                            });
                         });
                     }
                 }

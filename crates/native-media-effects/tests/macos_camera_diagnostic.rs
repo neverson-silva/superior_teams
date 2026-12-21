@@ -251,6 +251,7 @@ fn macos_saved_frame_mask_refinement_trial() {
         height: mask_height,
         timestamp_ns: 1,
         data: gray.into_raw(),
+        probabilities: None,
     };
     let mut compositor = WgpuVideoCompositor::new();
     let config = VideoEffectsConfig {

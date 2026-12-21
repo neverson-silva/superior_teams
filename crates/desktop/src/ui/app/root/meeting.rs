@@ -308,6 +308,7 @@ impl AppRoot {
             }
             MeetingViewAction::Live(MeetingLiveAction::SearchInvitePeople(query)) => {
                 let auth = self.backend.rust().auth.clone();
+                let runtime = crate::app_backend::runtime_handle().clone();
                 let live = self
                     .meeting
                     .read_with(cx, |view, _| view.live())
@@ -323,15 +324,14 @@ impl AppRoot {
                         return;
                     }
                     let query_for_search = query.clone();
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .search_directory_people(&query_for_search)
-                                .await
-                                .map_err(|_| String::from("directory_search_failed"))
-                        })
-                        .await;
+                    let result = super::await_tokio_task(runtime.spawn(async move {
+                        crate::infrastructure::remote::teams::StartupData::new(auth)
+                            .search_directory_people(&query_for_search)
+                            .await
+                            .map_err(|_| String::from("directory_search_failed"))
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(String::from("directory_search_failed")));
                     let _ = live.update(cx, |view, cx| {
                         view.set_invite_search_result(&query, result, cx);
                     });

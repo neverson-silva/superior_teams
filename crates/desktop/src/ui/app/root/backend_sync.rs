@@ -305,6 +305,7 @@ impl AppRoot {
             meeting_screen_share_active: rust.meeting_call_screen_share_active,
             meeting_microphone_enabled: rust.meeting_call_microphone_enabled,
             meeting_camera_enabled: rust.meeting_call_camera_enabled,
+            meeting_camera_requested: rust.meeting_call_camera_requested,
             meeting_video_frame: rust.meeting_call_video_frame.clone(),
             meeting_participant_video_frames: rust.meeting_call_participant_video_frames.clone(),
             meeting_camera_preview_state: Arc::clone(&rust.meeting_camera_preview_state),
@@ -2259,7 +2260,7 @@ impl AppRoot {
         let account_presence_changed = current_user_presence != self.last_account_menu_presence;
         let organizations_changed =
             arc_str_changed(&state.organizations_json, &self.last_organizations_json);
-        let organizations = if organizations_changed {
+        let organizations = if organizations_changed || account_changed {
             serde_json::from_str::<Vec<crate::domain::teams::Organization>>(
                 &state.organizations_json,
             )
@@ -2267,6 +2268,8 @@ impl AppRoot {
         } else {
             Vec::new()
         };
+        let account_email_for_registry = account_email.clone();
+        let current_user_id_for_registry = string(&current_profile, "id");
         if chrome_changed
             || account_changed
             || account_presence_changed
@@ -2282,7 +2285,7 @@ impl AppRoot {
                 view.set_status_message_visibility(account_show_when_messaged, cx);
                 if organizations_changed {
                     view.set_organizations(
-                        organizations,
+                        organizations.clone(),
                         crate::infrastructure::local::instance_tenant().map(str::to_owned),
                         cx,
                     );
@@ -2315,6 +2318,20 @@ impl AppRoot {
             self.set_account_profile_open(false, cx);
         }
         sync_arc_str(&mut self.last_profile_json, &state.profile_json);
+        if signed_in && (account_changed || organizations_changed) {
+            self.sync_authenticated_account_record(
+                current_user_id_for_registry,
+                current_user_name.clone(),
+                account_email_for_registry,
+                &organizations,
+                cx,
+            );
+        } else if !signed_in && chat_auth_state_changed {
+            self.mark_active_account_signed_out(cx);
+        }
+        if chrome_changed || account_changed || organizations_changed {
+            self.push_accounts_state_to_views(cx);
+        }
         if profile_changed || chrome_changed {
             self.profile_dialog.update(cx, |view, cx| {
                 view.theme = theme;
@@ -2693,16 +2710,19 @@ impl AppRoot {
         self.sync_detached_chat_session(session, cx);
         let auth_state_changed = self.last_auth_state != state.auth_state;
         self.last_auth_state = state.auth_state;
+        let capabilities = self.backend.rust().auth.capabilities();
         let mut team_catalog_request_started = false;
         if state.auth_state == AUTHENTICATED {
             let team_catalog_session = (state.startup_generation, state.auth_state);
             if self.team_catalog_session != Some(team_catalog_session) {
                 self.team_catalog_session = Some(team_catalog_session);
                 self.team_catalog_projection_session = None;
-                team_catalog_request_started = true;
                 Pin::new(&mut self.backend).set_team_catalog_json("[]".into());
                 Pin::new(&mut self.backend).set_team_catalog_issue(String::new());
-                Pin::new(&mut self.backend).load_team_catalog();
+                if capabilities.teams_and_channels {
+                    team_catalog_request_started = true;
+                    Pin::new(&mut self.backend).load_team_catalog();
+                }
                 self.load_chat_list_settings_for_session(state.startup_generation, cx);
             }
         } else {
@@ -2719,7 +2739,7 @@ impl AppRoot {
         }
         if auth_state_changed {
             self.reset_message_search(cx);
-            if state.auth_state == AUTHENTICATED {
+            if state.auth_state == AUTHENTICATED && capabilities.calendar {
                 self.request_calendar_range(0, cx);
             }
             if state.auth_state != AUTHENTICATED {
@@ -2879,6 +2899,7 @@ impl AppRoot {
                         .unwrap_or_default();
                     self.show_meeting_toast(
                         MeetingToastData {
+                            is_test: false,
                             notification_id: format!("{event_id}:{trigger_at}"),
                             title,
                             starts_at: string(&value, "startsAt"),
@@ -2968,6 +2989,7 @@ impl AppRoot {
                 };
                 self.show_meeting_toast(
                     MeetingToastData {
+                        is_test: false,
                         notification_id: format!("live:{}", meeting.thread_id),
                         title: meeting.title,
                         starts_at: String::new(),
@@ -3290,7 +3312,7 @@ impl AppRoot {
             Arc::clone(&state.meeting_call_network_json),
             Arc::clone(&state.meeting_call_media_status_json),
             state.meeting_microphone_enabled,
-            state.meeting_camera_enabled,
+            (state.meeting_camera_enabled, state.meeting_camera_requested),
             state.meeting_screen_share_active,
             state.meeting_busy,
             Arc::clone(&state.meeting_issue),
@@ -3360,6 +3382,7 @@ impl AppRoot {
                     participants,
                     state.meeting_microphone_enabled,
                     state.meeting_camera_enabled,
+                    state.meeting_camera_requested,
                     state.meeting_screen_share_active,
                 );
                 view.set_live_network_stats(cx, network);

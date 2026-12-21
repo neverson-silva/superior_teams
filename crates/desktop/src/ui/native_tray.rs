@@ -136,6 +136,15 @@ impl NativeTray {
         Ok(tray)
     }
 
+    pub(crate) fn set_tooltip(&self, tooltip: &str) {
+        let tooltip = if tooltip.trim().is_empty() {
+            "Superior Teams"
+        } else {
+            tooltip
+        };
+        let _ = self._icon.set_tooltip(Some(tooltip));
+    }
+
     pub(crate) fn set_presence_state(&mut self, presence: &str, visible: bool) {
         #[cfg(target_os = "macos")]
         {

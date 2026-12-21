@@ -187,6 +187,7 @@ pub(crate) mod organization_custom_emojis;
 mod organizations;
 mod serialization;
 mod substrate_search;
+pub(crate) mod transport;
 
 pub(crate) use super::meeting_recorder::{
     add_bot_body, caption_command_body, captions_data_id, captions_enabled_metadata, consent_body,

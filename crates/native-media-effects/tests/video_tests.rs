@@ -293,6 +293,7 @@ fn blur_excludes_thin_foreground_and_has_no_history_on_fast_motion() {
                 height: 48,
                 timestamp_ns: meta.timestamp_ns,
                 data: vec![0; 80 * 48],
+                probabilities: None,
             };
             let mut data = vec![];
             for (i, m) in mask.data.iter_mut().enumerate() {
@@ -341,6 +342,7 @@ fn matte_keeps_background_clear_and_preserves_confident_foreground() {
         data: (0..24)
             .flat_map(|_| [61, 128, 200, 248].into_iter().flat_map(|v| [v; 12]))
             .collect(),
+        probabilities: None,
     };
     let cfg = VideoEffectsConfig {
         background: BackgroundMode::Remove,

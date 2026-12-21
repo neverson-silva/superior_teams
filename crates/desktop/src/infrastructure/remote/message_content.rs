@@ -752,6 +752,10 @@ fn walk(
                     .unwrap_or_else(|| "plaintext".to_string());
                 let mut code = String::new();
                 append_exact_text(code_node.unwrap_or(node), &mut code);
+                let (language, code) =
+                    crate::domain::message_content::normalize_automatic_code_block(
+                        &language, &code,
+                    );
                 blocks.push(MessageBlock::Code { language, code });
                 return;
             }

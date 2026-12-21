@@ -276,20 +276,75 @@ pub enum ClipboardPasteAction {
     PlainText(String),
 }
 
+fn pretty_json_source(source: &str) -> Option<String> {
+    let trimmed = source.trim_start_matches('\u{feff}').trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}'))
+        && !(trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(trimmed).ok()?;
+    serde_json::to_string_pretty(&value).ok()
+}
+
+fn starts_with_curl_command(source: &str) -> bool {
+    source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| {
+            let line = line
+                .strip_prefix("$ ")
+                .or_else(|| line.strip_prefix("❯ "))
+                .unwrap_or(line);
+            let command = line.split_ascii_whitespace().next().unwrap_or_default();
+            command
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("curl"))
+        })
+}
+
+/// Corrects common missing or mismatched language tags on code blocks and
+/// pretty-prints valid JSON before it reaches the message renderer.
+pub(crate) fn normalize_automatic_code_block(language: &str, source: &str) -> (String, String) {
+    let requested = language.trim();
+    let normalized = requested.to_ascii_lowercase();
+    let unspecified = matches!(
+        normalized.as_str(),
+        "" | "plain" | "plaintext" | "text" | "code"
+    );
+    let pretty_json = pretty_json_source(source);
+
+    if let Some(pretty) = pretty_json.as_ref()
+        && (unspecified || normalized == "rust")
+    {
+        return ("json".to_owned(), pretty.clone());
+    }
+    if starts_with_curl_command(source) && (unspecified || normalized == "rust") {
+        return ("bash".to_owned(), source.to_owned());
+    }
+
+    let normalized_language = if requested.is_empty() {
+        String::new()
+    } else {
+        requested.to_owned()
+    };
+    let code = if normalized == "json" {
+        pretty_json.unwrap_or_else(|| source.to_owned())
+    } else {
+        source.to_owned()
+    };
+    (normalized_language, code)
+}
+
 /// Classifies pasted clipboard text:
 /// - Valid JSON objects/arrays are pretty-printed into a JSON code block.
 /// - Text with clear Markdown structure is marked for rich Markdown conversion.
 /// - Plain text and non-JSON code (SQL, PHP, Rust, etc.) remain plain text.
 pub fn parse_clipboard_content(text: &str) -> ClipboardPasteAction {
-    let trimmed = text.trim();
-    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-    {
-        if let Ok(value) = serde_json::from_str::<Value>(trimmed)
-            && let Ok(pretty) = serde_json::to_string_pretty(&value)
-        {
-            return ClipboardPasteAction::JsonCode { pretty };
-        }
+    if let Some(pretty) = pretty_json_source(text) {
+        return ClipboardPasteAction::JsonCode { pretty };
     }
     if looks_like_markdown(text) {
         return ClipboardPasteAction::Markdown {
@@ -402,10 +457,9 @@ pub fn compose_markdown_blocks(source: &str) -> Vec<MessageBlock> {
                 index += 1;
             }
             index = (index + 1).min(lines.len());
-            blocks.push(MessageBlock::Code {
-                language: language.trim().to_owned(),
-                code: code.join("\n"),
-            });
+            let source = code.join("\n");
+            let (language, code) = normalize_automatic_code_block(language.trim(), &source);
+            blocks.push(MessageBlock::Code { language, code });
             continue;
         }
         if let Some((level, heading_text)) = compose_heading_line(line) {

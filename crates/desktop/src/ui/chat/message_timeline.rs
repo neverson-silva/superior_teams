@@ -888,6 +888,7 @@ impl ChatView {
         let day = message_day(&message);
         let show_day = day.is_some() && previous.and_then(message_day) != day;
         let can_react = message.delivery_state == "sent";
+        let can_hover_actions = message.delivery_state != "deleted";
         let row_id = SharedString::from(super::message_projection_key(&message));
         let author_user_id = normalize_message_sender(&message.sender_id);
         let author_display_name = message.author.clone();
@@ -1319,32 +1320,36 @@ impl ChatView {
                         },
                     )
                     .when(
-                        self.message_hovered_index == Some(index)
-                            || self.reaction_picker_message_index == Some(index)
-                            || (self.message_actions_open
-                                && self.message_action_key.as_deref()
-                                    == Some(super::message_projection_key(&message).as_str())),
+                        can_hover_actions
+                            && (self.message_hovered_index == Some(index)
+                                || self.reaction_picker_message_index == Some(index)
+                                || (self.message_actions_open
+                                    && self.message_action_key.as_deref()
+                                        == Some(super::message_projection_key(&message).as_str()))),
                         |element| element.child(self.render_message_reactions(index, &message, cx)),
                     )
                     .id(SharedString::from(format!("message-hover-bubble-{index}")))
-                    .on_hover(hover)
+                    .when(can_hover_actions, |element| element.on_hover(hover))
             })
             .when_some(
-                translation_state.as_ref().map(|translation| {
-                    if translation.show_translation {
-                        tr(
-                            locale,
-                            "message-translation.showOriginal",
-                            "Tradução · Ver original",
-                        )
-                    } else {
-                        tr(
-                            locale,
-                            "message-translation.showTranslation",
-                            "Ver tradução",
-                        )
-                    }
-                }),
+                translation_state
+                    .as_ref()
+                    .filter(|_| can_hover_actions)
+                    .map(|translation| {
+                        if translation.show_translation {
+                            tr(
+                                locale,
+                                "message-translation.showOriginal",
+                                "Tradução · Ver original",
+                            )
+                        } else {
+                            tr(
+                                locale,
+                                "message-translation.showTranslation",
+                                "Ver tradução",
+                            )
+                        }
+                    }),
                 |element, label| {
                     let message_id = message.id.clone();
                     element.child(

@@ -30,12 +30,16 @@ pub trait AudioDspPort: Send {
 }
 
 /// Grayscale `[0..=255]` person segmentation mask (`255` = foreground person, `0` = background).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SegmentationMask {
     pub width: u32,
     pub height: u32,
     pub timestamp_ns: u64,
     pub data: Vec<u8>,
+    /// Unquantized model probabilities in `[0, 1]`, when the backend exposes
+    /// them. `data` remains available for consumers that need an 8-bit mask,
+    /// but spatial and temporal refinement should prefer these probabilities.
+    pub probabilities: Option<Vec<f32>>,
     /// True when the model predicts opacity directly rather than person confidence.
     pub is_alpha_matte: bool,
 }
@@ -48,6 +52,16 @@ impl SegmentationMask {
         if self.width == 0 || self.height == 0 || self.data.len() != expected {
             return Err(EffectsError::InvalidConfiguration(
                 "mask buffer length does not match width * height".into(),
+            ));
+        }
+        if self.probabilities.as_ref().is_some_and(|values| {
+            values.len() != expected
+                || values
+                    .iter()
+                    .any(|value| !value.is_finite() || !(0.0..=1.0).contains(value))
+        }) {
+            return Err(EffectsError::InvalidConfiguration(
+                "mask probability buffer is invalid".into(),
             ));
         }
         Ok(())

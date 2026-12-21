@@ -137,12 +137,55 @@ impl PersonSegmentationPort for CudaPortraitMatting {
                 "PP-MattingV2 requires a CPU-readable camera frame".into(),
             )
         })?;
+        #[cfg(debug_assertions)]
+        let preprocess_started = Instant::now();
         self.preprocessor
             .prepare_input_nchw(bytes, &meta.format, WIDTH, HEIGHT)?;
         for (dst, &src) in self.signed_rgb.iter_mut().zip(self.preprocessor.input()) {
             *dst = src * 2.0 - 1.0;
         }
-        infer(&mut self.session, &self.signed_rgb, meta.timestamp_ns)
+        #[cfg(debug_assertions)]
+        {
+            super::diagnostics::capture_preprocessed(
+                meta.sequence,
+                "02-preprocessed-signed",
+                &self.signed_rgb,
+                WIDTH,
+                HEIGHT,
+                -1.0,
+                1.0,
+            );
+            super::diagnostics::record_timing(
+                meta.sequence,
+                "preprocessing",
+                preprocess_started.elapsed().as_micros() as u64,
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "execution_provider",
+                "onnxruntime:CUDA",
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "input_tensor_bytes",
+                INPUT_SHAPE.iter().product::<usize>() * std::mem::size_of::<f32>(),
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "output_tensor_bytes",
+                WIDTH * HEIGHT * std::mem::size_of::<f32>(),
+            );
+        }
+        #[cfg(debug_assertions)]
+        let inference_started = Instant::now();
+        let output = infer(&mut self.session, &self.signed_rgb, meta.timestamp_ns);
+        #[cfg(debug_assertions)]
+        super::diagnostics::record_timing(
+            meta.sequence,
+            "inference_cuda_pp_matting_v2",
+            inference_started.elapsed().as_micros() as u64,
+        );
+        output
     }
 
     fn reset(&mut self) {}

@@ -599,18 +599,18 @@ impl AppRoot {
                 draft_revision,
             } => {
                 let auth = self.backend.rust().auth.clone();
+                let runtime = crate::app_backend::runtime_handle().clone();
                 let chat = self.chat.downgrade();
                 let chat_id_for_result = chat_id.clone();
                 cx.spawn(async move |_, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .schedule_chat_message(&chat_id, &body, send_at_ms, &display_name)
-                                .await
-                                .map_err(|error| error.ui_issue_json())
-                        })
-                        .await;
+                    let result = super::await_tokio_task(runtime.spawn(async move {
+                        crate::infrastructure::remote::teams::StartupData::new(auth)
+                            .schedule_chat_message(&chat_id, &body, send_at_ms, &display_name)
+                            .await
+                            .map_err(|error| error.ui_issue_json())
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(crate::errors::ui_issue_json("generic")));
                     let _ = chat.update(cx, |view, cx| {
                         view.finish_scheduled_send(
                             &chat_id_for_result,
@@ -631,6 +631,7 @@ impl AppRoot {
             } => {
                 self.composer_media_search_tasks.remove(&kind);
                 let auth = self.backend.rust().auth.clone();
+                let runtime = crate::app_backend::runtime_handle().clone();
                 let chat = self.chat.downgrade();
                 let query_for_search = query.clone();
                 let task = cx.spawn(async move |root, cx| {
@@ -645,15 +646,14 @@ impl AppRoot {
                     if !query_is_current {
                         return;
                     }
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .search_composer_media(&query_for_search, &language, kind)
-                                .await
-                                .map_err(|error| error.ui_issue_json())
-                        })
-                        .await;
+                    let result = super::await_tokio_task(runtime.spawn(async move {
+                        crate::infrastructure::remote::teams::StartupData::new(auth)
+                            .search_composer_media(&query_for_search, &language, kind)
+                            .await
+                            .map_err(|error| error.ui_issue_json())
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(crate::errors::ui_issue_json("generic")));
                     let _ = root.update(cx, |root, cx| {
                         let current = root.chat.update(cx, |view, _| {
                             view.composer_media_search_is_current(kind, &query, revision)
@@ -672,17 +672,17 @@ impl AppRoot {
             }
             ChatAction::LoadOrganizationCustomEmojis { revision } => {
                 let auth = self.backend.rust().auth.clone();
+                let runtime = crate::app_backend::runtime_handle().clone();
                 let chat = self.chat.downgrade();
                 cx.spawn(async move |_, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .organization_custom_emojis()
-                                .await
-                                .map_err(|error| error.ui_issue_json())
-                        })
-                        .await;
+                    let result = super::await_tokio_task(runtime.spawn(async move {
+                        crate::infrastructure::remote::teams::StartupData::new(auth)
+                            .organization_custom_emojis()
+                            .await
+                            .map_err(|error| error.ui_issue_json())
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(crate::errors::ui_issue_json("generic")));
                     let _ = chat.update(cx, |view, cx| {
                         view.set_composer_organization_custom_emojis(revision, result, cx);
                     });
@@ -1136,29 +1136,29 @@ impl AppRoot {
             }
             ChatAction::SearchNewChatPeople { query, revision } => {
                 let auth = self.backend.rust().auth.clone();
+                let runtime = crate::app_backend::runtime_handle().clone();
                 let chat = self.chat.downgrade();
                 let locale = self.locale;
+                let people_search_failed = tr(
+                    locale,
+                    "chat.errors.peopleDirectorySearchFailed",
+                    "Não foi possível pesquisar pessoas no diretório.",
+                )
+                .to_string();
+                let people_search_failed_for_remote = people_search_failed.clone();
                 let query_for_search = query.clone();
                 cx.spawn(async move |_, cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(250))
                         .await;
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move {
-                            crate::infrastructure::remote::teams::StartupData::new(auth)
-                                .search_directory_people(&query_for_search)
-                                .await
-                                .map_err(|_| {
-                                    tr(
-                                        locale,
-                                        "chat.errors.peopleDirectorySearchFailed",
-                                        "Não foi possível pesquisar pessoas no diretório.",
-                                    )
-                                    .to_string()
-                                })
-                        })
-                        .await;
+                    let result = super::await_tokio_task(runtime.spawn(async move {
+                        crate::infrastructure::remote::teams::StartupData::new(auth)
+                            .search_directory_people(&query_for_search)
+                            .await
+                            .map_err(|_| people_search_failed_for_remote)
+                    }))
+                    .await
+                    .unwrap_or_else(|_| Err(people_search_failed));
                     let _ = chat.update(cx, |view, cx| {
                         view.set_new_chat_people_result(&query, revision, result, cx);
                     });

@@ -1566,15 +1566,22 @@ impl Render for MeetingPrejoin {
 
         let avatar = if let Some(source) = self.authenticated_user_image.clone() {
             div()
+                .flex_none()
                 .size(px(MEETING_TITLEBAR_PROFILE_SIZE_PHYSICAL / scale_factor))
                 .rounded_full()
                 .overflow_hidden()
                 .border_1()
                 .border_color(rgb(theme.color_rgb("meetingPrejoinBorder")))
-                .child(img(source).size_full().object_fit(ObjectFit::Cover))
+                .child(
+                    img(source)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
                 .into_any_element()
         } else {
             div()
+                .flex_none()
                 .size(px(MEETING_TITLEBAR_PROFILE_SIZE_PHYSICAL / scale_factor))
                 .flex()
                 .items_center()

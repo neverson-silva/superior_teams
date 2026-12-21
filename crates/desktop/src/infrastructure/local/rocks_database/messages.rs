@@ -3813,10 +3813,9 @@ pub(super) fn insert_message_in_write(
             .modified_at
             .clone()
             .or_else(|| previous.message.modified_at.clone());
-        if incoming.delivery_state == "deleted" {
-            next.reactions = previous.message.reactions.clone();
-            next.content = previous.message.content.clone();
-        }
+        // Deletion records are tombstones with intentionally empty content and
+        // reactions. Restoring the previous payload would render the deleted
+        // message again after either a realtime update or a warmup sync.
         remove_message_indexes(txn, store, &chat_key, &primary, &previous.message)?;
         super::search::replace_message_search_indexes(
             txn,

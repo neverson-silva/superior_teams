@@ -11,7 +11,9 @@ use std::sync::{Arc, OnceLock};
 
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use superiorteams_media_core::frame::{PixelFormat, VideoFormat, VideoFrame};
+use superiorteams_media_core::frame::{
+    ColorRange, MatrixCoefficients, PixelFormat, VideoFormat, VideoFrame,
+};
 use tract_onnx::prelude::*;
 use tract_onnx::tract_hir::infer::InferenceModelExt;
 
@@ -71,9 +73,13 @@ pub(crate) fn calibrated_mask(
         )));
     }
 
-    // The graph already ends in sigmoid. Reject corrupt results so the next
-    // backend retries this exact frame instead of blurring the entire scene.
-    if alphas.iter().any(|x| !(0.0..=1.0).contains(x)) {
+    // The graph already ends in sigmoid. Keep its f32 probabilities intact for
+    // edge-aware and temporal processing; make the legacy 8-bit view only for
+    // consumers that cannot use floating-point masks.
+    if alphas
+        .iter()
+        .any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
+    {
         return Err(EffectsError::InferenceFailed(
             "invalid sigmoid output".into(),
         ));
@@ -86,6 +92,7 @@ pub(crate) fn calibrated_mask(
         height: height as u32,
         timestamp_ns,
         data,
+        probabilities: Some(alphas.to_vec()),
     })
 }
 
@@ -349,38 +356,152 @@ fn prepare_yuyv_nchw(
                 EffectsError::UnsupportedFormat("YUYV plane size overflow".into())
             })?)
             .ok_or_else(|| EffectsError::UnsupportedFormat("YUYV frame size overflow".into()))?;
-    if width == 0 || height == 0 || !width.is_multiple_of(2) || src.len() < required {
+    if width == 0
+        || height == 0
+        || !width.is_multiple_of(2)
+        || plane.row_stride < width * 2
+        || src.len() < required
+    {
         return Err(EffectsError::UnsupportedFormat(
             "YUYV frame geometry or storage is invalid".into(),
         ));
     }
 
-    let pixels = model_width * model_height;
-    if output.len() != 3 * pixels {
+    let offset = plane.offset.unwrap_or(0);
+    fill_yuv_nchw(fmt, model_width, model_height, output, |x, y| {
+        let luma = bilinear_sample(x, y, &mut |sample_x, sample_y| {
+            let x = sample_x.min(width - 1);
+            let y = sample_y.min(height - 1);
+            let pair = offset + y * plane.row_stride + (x / 2) * 4;
+            (
+                f32::from(src[pair + if x.is_multiple_of(2) { 0 } else { 2 }]),
+                0.0,
+                0.0,
+            )
+        })
+        .0;
+        // In packed 4:2:2, each chroma sample is centered between its two
+        // luma samples. Keep that phase when resizing to the model grid.
+        let chroma_x = ((x - 0.5) / 2.0).clamp(0.0, (width / 2 - 1) as f32);
+        let chroma = bilinear_sample(chroma_x, y, &mut |sample_x, sample_y| {
+            let cx = sample_x.min(width / 2 - 1);
+            let cy = sample_y.min(height - 1);
+            let pair = offset + cy * plane.row_stride + cx * 4;
+            (0.0, f32::from(src[pair + 1]), f32::from(src[pair + 3]))
+        });
+        (luma, chroma.1, chroma.2)
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct YuvToRgbCoefficients {
+    y_offset: f32,
+    y_scale: f32,
+    u_scale: f32,
+    v_scale: f32,
+    rv: f32,
+    gu: f32,
+    gv: f32,
+    bu: f32,
+}
+
+fn yuv_to_rgb_coefficients(fmt: &VideoFormat) -> YuvToRgbCoefficients {
+    let limited = fmt.colorimetry.range != ColorRange::Full;
+    let (rv, gu, gv, bu) = match fmt.colorimetry.matrix {
+        MatrixCoefficients::Bt709 => (1.5748, -0.1873, -0.4681, 1.8556),
+        MatrixCoefficients::Bt2020 => (1.4746, -0.16455, -0.57135, 1.8814),
+        MatrixCoefficients::Bt601 | MatrixCoefficients::Identity => {
+            (1.402, -0.3441, -0.7141, 1.772)
+        }
+        MatrixCoefficients::Unknown if fmt.height >= 720 => (1.5748, -0.1873, -0.4681, 1.8556),
+        MatrixCoefficients::Unknown => (1.402, -0.3441, -0.7141, 1.772),
+    };
+    YuvToRgbCoefficients {
+        y_offset: if limited { 16.0 } else { 0.0 },
+        y_scale: if limited { 255.0 / 219.0 } else { 1.0 },
+        u_scale: if limited { 255.0 / 224.0 } else { 1.0 },
+        v_scale: if limited { 255.0 / 224.0 } else { 1.0 },
+        rv,
+        gu,
+        gv,
+        bu,
+    }
+}
+
+fn fill_yuv_nchw(
+    fmt: &VideoFormat,
+    model_width: usize,
+    model_height: usize,
+    output: &mut [f32],
+    mut sample_yuv: impl FnMut(f32, f32) -> (f32, f32, f32),
+) -> Result<(), EffectsError> {
+    let width = fmt.width as usize;
+    let height = fmt.height as usize;
+    let pixels = model_width.checked_mul(model_height).ok_or_else(|| {
+        EffectsError::InvalidConfiguration("YUV model tensor dimensions overflow".into())
+    })?;
+    if output.len() != 3 * pixels || width == 0 || height == 0 {
         return Err(EffectsError::UnsupportedFormat(
-            "YUYV model tensor has an invalid size".into(),
+            "YUV model tensor has invalid dimensions".into(),
         ));
     }
+    let coefficients = yuv_to_rgb_coefficients(fmt);
     let (red, rest) = output.split_at_mut(pixels);
     let (green, blue) = rest.split_at_mut(pixels);
-    const INV_255: f32 = 1.0 / 255.0;
     for model_y in 0..model_height {
-        let y = ((2 * model_y + 1) * height / (2 * model_height)).min(height - 1);
-        let row_offset = plane.offset.unwrap_or(0) + y * plane.row_stride;
+        let source_y = ((model_y as f32 + 0.5) * height as f32 / model_height as f32 - 0.5)
+            .clamp(0.0, (height - 1) as f32);
         for model_x in 0..model_width {
-            let x = ((2 * model_x + 1) * width / (2 * model_width)).min(width - 1);
-            let pair_offset = row_offset + (x / 2) * 4;
-            let y_byte = src[pair_offset + if x.is_multiple_of(2) { 0 } else { 2 }];
-            let u = f32::from(src[pair_offset + 1]) - 128.0;
-            let v = f32::from(src[pair_offset + 3]) - 128.0;
-            let luma = (f32::from(y_byte) - 16.0) * 1.164;
+            let source_x = ((model_x as f32 + 0.5) * width as f32 / model_width as f32 - 0.5)
+                .clamp(0.0, (width - 1) as f32);
+            let (luma, u, v) = bilinear_sample(source_x, source_y, &mut |x, y| {
+                sample_yuv(x as f32, y as f32)
+            });
+            let y = (luma - coefficients.y_offset) * coefficients.y_scale;
+            let u = (u - 128.0) * coefficients.u_scale;
+            let v = (v - 128.0) * coefficients.v_scale;
             let index = model_y * model_width + model_x;
-            red[index] = (luma + 1.596 * v).clamp(0.0, 255.0) * INV_255;
-            green[index] = (luma - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) * INV_255;
-            blue[index] = (luma + 2.017 * u).clamp(0.0, 255.0) * INV_255;
+            red[index] = ((y + coefficients.rv * v) / 255.0).clamp(0.0, 1.0);
+            green[index] =
+                ((y + coefficients.gu * u + coefficients.gv * v) / 255.0).clamp(0.0, 1.0);
+            blue[index] = ((y + coefficients.bu * u) / 255.0).clamp(0.0, 1.0);
         }
     }
     Ok(())
+}
+
+fn bilinear_sample(
+    x: f32,
+    y: f32,
+    sample: &mut impl FnMut(usize, usize) -> (f32, f32, f32),
+) -> (f32, f32, f32) {
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+    let tx = x - x0 as f32;
+    let ty = y - y0 as f32;
+    let top_left = sample(x0, y0);
+    let top_right = sample(x1, y0);
+    let bottom_left = sample(x0, y1);
+    let bottom_right = sample(x1, y1);
+    let interpolate = |c: usize| {
+        let top = top_left_component(top_left, c)
+            + (top_left_component(top_right, c) - top_left_component(top_left, c)) * tx;
+        let bottom = top_left_component(bottom_left, c)
+            + (top_left_component(bottom_right, c) - top_left_component(bottom_left, c)) * tx;
+        top + (bottom - top) * ty
+    };
+    (interpolate(0), interpolate(1), interpolate(2))
+}
+
+fn top_left_component(sample: (f32, f32, f32), channel: usize) -> f32 {
+    match channel {
+        0 => sample.0,
+        1 => sample.1,
+        _ => sample.2,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,32 +592,35 @@ fn prepare_nv12_nchw(
         ));
     }
 
-    let n = mw * mh;
-    let (r_plane, rest) = input_nchw.split_at_mut(n);
-    let (g_plane, b_plane) = rest.split_at_mut(n);
-
-    for my in 0..mh {
-        let fy = ((my as f32 + 0.5) * h as f32 / mh as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-        let sy = fy.round() as usize;
-        let y_row = &src_bytes[y_off + sy * y_plane.row_stride..];
-        let uv_row = &src_bytes[uv_off + (sy / 2) * uv_plane.row_stride..];
-        let row_dst = my * mw;
-
-        for mx in 0..mw {
-            let fx = ((mx as f32 + 0.5) * w as f32 / mw as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-            let sx = fx.round() as usize;
-            let y_val = f32::from(y_row[sx]) - 16.0;
-            let uv_idx = (sx / 2) * 2;
-            let u_val = f32::from(uv_row[uv_idx]) - 128.0;
-            let v_val = f32::from(uv_row[uv_idx + 1]) - 128.0;
-
-            let idx = row_dst + mx;
-            r_plane[idx] = ((1.164 * y_val + 1.596 * v_val) / 255.0).clamp(0.0, 1.0);
-            g_plane[idx] =
-                ((1.164 * y_val - 0.392 * u_val - 0.813 * v_val) / 255.0).clamp(0.0, 1.0);
-            b_plane[idx] = ((1.164 * y_val + 2.017 * u_val) / 255.0).clamp(0.0, 1.0);
-        }
-    }
+    let chroma_width = w.div_ceil(2);
+    let chroma_height = h.div_ceil(2);
+    fill_yuv_nchw(fmt, mw, mh, input_nchw, |x, y| {
+        let luma = bilinear_sample(x, y, &mut |sample_x, sample_y| {
+            let x = sample_x.min(w - 1);
+            let y = sample_y.min(h - 1);
+            (
+                f32::from(src_bytes[y_off + y * y_plane.row_stride + x]),
+                0.0,
+                0.0,
+            )
+        })
+        .0;
+        // NV12 chroma cells are centered over 2x2 luma blocks. Preserve that
+        // siting while sampling their half-resolution grid.
+        let chroma_x = ((x - 0.5) / 2.0).clamp(0.0, (chroma_width - 1) as f32);
+        let chroma_y = ((y - 0.5) / 2.0).clamp(0.0, (chroma_height - 1) as f32);
+        let chroma = bilinear_sample(chroma_x, chroma_y, &mut |cx, cy| {
+            let cx = cx.min(chroma_width - 1);
+            let cy = cy.min(chroma_height - 1);
+            let index = uv_off + cy * uv_plane.row_stride + cx * 2;
+            (
+                0.0,
+                f32::from(src_bytes[index]),
+                f32::from(src_bytes[index + 1]),
+            )
+        });
+        (luma, chroma.1, chroma.2)
+    })?;
     Ok(())
 }
 
@@ -529,17 +653,44 @@ impl PersonSegmentationPort for TractNeuralSegmenter {
 
         let variant = self.select_variant(fmt.width, fmt.height);
         let (mw, mh) = variant.dims();
+        #[cfg(debug_assertions)]
+        let preprocess_started = std::time::Instant::now();
         self.preprocessor
             .prepare_input_nchw(src_bytes, fmt, mw, mh)?;
+        #[cfg(debug_assertions)]
+        {
+            super::diagnostics::capture_preprocessed(
+                meta.sequence,
+                "02-preprocessed",
+                self.preprocessor.input(),
+                mw,
+                mh,
+                0.0,
+                1.0,
+            );
+            super::diagnostics::record_timing(
+                meta.sequence,
+                "preprocessing",
+                preprocess_started.elapsed().as_micros() as u64,
+            );
+        }
 
         let plan = self.plan_for(variant)?;
         let tensor =
             Tensor::from_shape(&[1, 3, mh, mw], self.preprocessor.input()).map_err(|e| {
                 EffectsError::InferenceFailed(format!("failed to construct input tensor: {e}"))
             })?;
+        #[cfg(debug_assertions)]
+        let inference_started = std::time::Instant::now();
         let outputs = plan
             .run(tvec!(tensor.into()))
             .map_err(|e| EffectsError::InferenceFailed(format!("neural inference failed: {e}")))?;
+        #[cfg(debug_assertions)]
+        super::diagnostics::record_timing(
+            meta.sequence,
+            "inference_tract_cpu",
+            inference_started.elapsed().as_micros() as u64,
+        );
 
         let alphas = outputs
             .first()
@@ -583,4 +734,30 @@ pub fn inspect_input(
             (processor.input()[(c * h + y as usize) * w + x as usize] * 255.).round() as u8
         }))
     }))
+}
+
+#[cfg(test)]
+mod probability_mask_tests {
+    use super::calibrated_mask;
+
+    #[test]
+    fn calibration_keeps_float_probabilities_in_addition_to_legacy_bytes() {
+        let probabilities = [0.1234, 0.5017, 0.9981, 0.0];
+        let mask = calibrated_mask(&probabilities, 2, 2, 77).unwrap();
+        assert_eq!(
+            mask.probabilities.as_deref(),
+            Some(probabilities.as_slice())
+        );
+        assert_eq!(mask.data.len(), probabilities.len());
+        assert!(
+            mask.probabilities
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(&mask.data)
+                .any(|(probability, quantized)| {
+                    (probability - f32::from(*quantized) / 255.0).abs() > 0.0001
+                })
+        );
+    }
 }

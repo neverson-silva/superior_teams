@@ -112,8 +112,19 @@ NVIDIA pmon where supported).
 For controlled comparisons, debug builds also accept
 `SUPERIOR_BLUR_DISABLE_JOINT_BILATERAL=1` and
 `SUPERIOR_BLUR_DISABLE_TEMPORAL_MASK=1`. The first bypasses the shared RGB-guided
-mask refiner for CPU and WGPU composition. The second disables the replacement
-mode's temporal EMA. Neither setting affects release builds.
+mask refiner for CPU and WGPU composition. The second disables the motion-gated
+temporal smoothing for both blur and replacement. Neither setting affects
+release builds.
+
+For a bounded live capture, set `SUPERIOR_SEGMENTATION_DIAGNOSTICS_DIR` to a
+private directory before launching a debug build. It saves at most 30 input
+frames, model tensors, raw and upscaled probabilities, temporally stabilized
+masks, refined alpha masks, and the composited frame. The Linux encoder also
+saves the exact CPU frame passed to its encoder as `.bin` plus a metadata file.
+The capture writes raw camera pixels and adds GPU readbacks/synchronization, so
+use it only while diagnosing and keep the directory private. If a matching
+`<sequence>-reference.png` binary mask is present, it writes an error overlay
+and IoU, Dice, and boundary F-score to `segmentation-metrics.csv`.
 
 For offline inspection, put numbered PNGs starting at `0.png` in a private
 directory. The H.264 test repeats `3.png` and needs even dimensions. From this

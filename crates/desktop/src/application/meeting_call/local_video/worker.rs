@@ -5,6 +5,7 @@ impl LocalVideoWorker {
     pub(in crate::application::meeting_call) fn start(
         kind: LocalVideoKind,
         generation: u64,
+        current_camera_generation: Option<Arc<AtomicU64>>,
         source: VideoSourceId,
         events: mpsc::Sender<LocalVideoEvent>,
         failures: mpsc::UnboundedSender<LocalVideoFailure>,
@@ -25,6 +26,12 @@ impl LocalVideoWorker {
                 LocalVideoKind::Screen => "superior-media-screen".into(),
             })
             .spawn(move || {
+                let is_current = || {
+                    !worker_stop.load(Ordering::Acquire)
+                        && current_camera_generation.as_ref().is_none_or(|current| {
+                            current.load(Ordering::Acquire) == generation
+                        })
+                };
                 let effects_config = local_video_effects_config(kind, media_effects.as_ref());
                 let mut effects_identity = effects_config
                     .as_ref()
@@ -36,6 +43,7 @@ impl LocalVideoWorker {
                     generation,
                     source,
                     encoder_effects_enabled,
+                    &is_current,
                 );
                 let (mut capture, first_frame, first_frame_captured_at, mut encoder) = match setup {
                     Ok(pipeline) => pipeline,
@@ -71,7 +79,15 @@ impl LocalVideoWorker {
                     }
                 }
                 let video_io = NativeMediaEngine::for_host().realtime_video_io();
+                if !is_current() {
+                    drop(first_frame);
+                    let _ = capture.stop();
+                    let _ = encoder.finish();
+                    let _ = ready_tx.send(Err("video capture was cancelled".into()));
+                    return;
+                }
                 if ready_tx.send(Ok(())).is_err() {
+                    drop(first_frame);
                     let _ = capture.stop();
                     let _ = encoder.finish();
                     return;
@@ -104,7 +120,7 @@ impl LocalVideoWorker {
                 let mut event_queue_drops = 0_u64;
                 #[cfg(feature = "dev-profiling")]
                 let mut capture_to_output_samples = VideoLatencySamples::default();
-                while !worker_stop.load(Ordering::Acquire) {
+                while is_current() {
                     // Hardware encoders can publish asynchronously between
                     // captures. Drain before checking for a new raw frame.
                     while let Some(packet) = encoder.try_next_packet() {
@@ -317,11 +333,11 @@ impl LocalVideoWorker {
                             event_queue_drops = 0;
                             last_video_report_at = StdInstant::now();
                         }
-                        if worker_stop.load(Ordering::Acquire) {
+                        if !is_current() {
                             break;
                         }
                     }
-                    if worker_stop.load(Ordering::Acquire) {
+                    if !is_current() {
                         break;
                     }
                     let (next, captured_at) = if let Some(next) = frame.take() {
@@ -589,8 +605,14 @@ impl LocalVideoWorker {
                     encoded_frames = encoded_frames.saturating_add(1);
                 }
 
+                drop(frame);
+                if kind == LocalVideoKind::Camera {
+                    let _ = capture.stop();
+                }
                 let _ = encoder.finish();
-                let _ = capture.stop();
+                if kind == LocalVideoKind::Screen {
+                    let _ = capture.stop();
+                }
             })
             .map_err(|error| error.to_string())?;
 

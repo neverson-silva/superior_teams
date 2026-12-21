@@ -253,14 +253,13 @@ impl SettingsPageView {
         let external = self.absence.draft.external_audience != "none";
         let scheduled = self.absence.draft.status == "scheduled";
         let header = div()
-            .h(px(62.))
+            .h(px(SETTINGS_HEADER_HEIGHT))
             .flex_none()
             .px(px(20.))
             .flex()
             .items_center()
             .gap(px(14.))
-            .border_b_1()
-            .border_color(rgb(p.border))
+            .bg(rgb(p.header))
             .text_size(px(18.))
             .text_color(rgb(p.text))
             .child(

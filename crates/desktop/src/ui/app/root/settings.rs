@@ -225,6 +225,12 @@ impl AppRoot {
                 self.sync_backend(cx);
             }
             SettingsIntent::TestNotificationRequested => self.send_test_notification(cx),
+            SettingsIntent::TestIncomingCallNotificationRequested => {
+                self.test_incoming_call_notification(cx)
+            }
+            SettingsIntent::TestMeetingStartedNotificationRequested => {
+                self.test_meeting_started_notification(cx)
+            }
             SettingsIntent::OpenNotificationSettingsRequested => {
                 Self::open_system_settings(
                     crate::domain::general_settings::SystemSettingsTarget::Notifications,
@@ -257,6 +263,27 @@ impl AppRoot {
                 if let Ok(url) = url::Url::from_directory_path(&directory) {
                     cx.open_url(url.as_str());
                 }
+            }
+            SettingsIntent::AccountsSelected => {
+                self.accounts_settings_feedback.clear();
+                self.accounts_settings_feedback_is_error = false;
+                self.refresh_account_profiles(cx);
+            }
+            SettingsIntent::AddAccountRequested(kind) => {
+                self.connect_another_account(kind, cx);
+            }
+            SettingsIntent::OpenAccountRequested(profile_id) => {
+                self.open_or_focus_account(profile_id, cx);
+            }
+            SettingsIntent::RemoveAccountRequested(profile_id) => {
+                self.remove_saved_account(profile_id, cx);
+            }
+            SettingsIntent::SwitchOrganizationRequested(tenant_id) => {
+                self.open_or_focus_organization(tenant_id, cx);
+            }
+            SettingsIntent::SignOutAccountRequested => {
+                self.mark_active_account_signed_out(cx);
+                Pin::new(&mut self.backend).sign_out();
             }
             SettingsIntent::GeneralSettingsChanged(change) => {
                 let previous = self.general_settings.clone();

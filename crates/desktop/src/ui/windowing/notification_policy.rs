@@ -91,6 +91,15 @@ impl NotificationPosition {
         self.alignment().is_none()
     }
 
+    /// Use a conservative custom corner when a desktop does not expose a
+    /// usable placement for an independently rendered application window.
+    pub fn custom_surface_fallback(self) -> Self {
+        match self {
+            Self::NearNotificationWidget | Self::SystemManaged => Self::BottomRight,
+            position => position,
+        }
+    }
+
     /// `(top, right, bottom, left)` anchors for a layer-shell surface.
     pub fn layer_shell_edges(self) -> Option<(bool, bool, bool, bool)> {
         let (horizontal, vertical) = self.alignment()?;
@@ -109,10 +118,8 @@ impl NotificationPosition {
 
     pub fn entry_offset(self, distance: f32) -> (f32, f32) {
         match self.alignment() {
-            Some((Horizontal::Left, _)) => (-distance, 0.),
-            Some((Horizontal::Right, _)) => (distance, 0.),
-            Some((Horizontal::Center, Vertical::Top)) => (0., -distance),
-            Some((Horizontal::Center, Vertical::Bottom)) => (0., distance),
+            Some((_, Vertical::Top)) => (0., -distance),
+            Some((_, Vertical::Bottom)) => (0., distance),
             None => (0., 0.),
         }
     }
@@ -204,6 +211,17 @@ pub(crate) fn compositor_uses_wayland(compositor_name: &str) -> bool {
     }
 }
 
+pub(crate) fn uses_gnome_banner_queue() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        active_linux_desktop(active_linux_distro()) == LinuxDesktop::Gnome
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn resolve_linux_position(
     desktop: LinuxDesktop,
@@ -223,8 +241,7 @@ fn resolve_linux_position(
         return fixed(NotificationPosition::BottomRight);
     }
     match (desktop, distro) {
-        (LinuxDesktop::Gnome, LinuxDistro::Ubuntu) => fixed(NotificationPosition::TopCenter),
-        (LinuxDesktop::Gnome, _) => fixed(NotificationPosition::TopRight),
+        (LinuxDesktop::Gnome, _) => fixed(NotificationPosition::TopCenter),
         (LinuxDesktop::Cinnamon | LinuxDesktop::Deepin | LinuxDesktop::Lxqt, _) => {
             fixed(NotificationPosition::BottomRight)
         }
@@ -412,7 +429,7 @@ mod tests {
         assert_eq!(
             resolve_linux_position(LinuxDesktop::Gnome, LinuxDistro::Other, SessionType::X11)
                 .position,
-            NotificationPosition::TopRight
+            NotificationPosition::TopCenter
         );
         for desktop in [
             LinuxDesktop::Cinnamon,
@@ -504,6 +521,22 @@ mod tests {
                 px(16.)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn custom_surfaces_fall_back_to_a_fixed_corner_without_desktop_geometry() {
+        assert_eq!(
+            NotificationPosition::SystemManaged.custom_surface_fallback(),
+            NotificationPosition::BottomRight
+        );
+        assert_eq!(
+            NotificationPosition::NearNotificationWidget.custom_surface_fallback(),
+            NotificationPosition::BottomRight
+        );
+        assert_eq!(
+            NotificationPosition::TopCenter.custom_surface_fallback(),
+            NotificationPosition::TopCenter
         );
     }
 }

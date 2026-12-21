@@ -58,11 +58,11 @@ use crate::{
             EVT_GROUP_VIDEO_CALL, EVT_TEAMS_CALL, build_acceptance_acknowledgement,
             decode_push_envelope, decompress_zlib_or_gzip,
         },
+        transport::{TeamsTransportCredential, acquire_transport_credential, transport_origin},
     },
 };
 
 const REGISTRAR: &str = "https://teams.cloud.microsoft/registrar/prod/V2/registrations";
-const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
 const IC3_RESOURCE: &str = "https://ic3.teams.office.com";
 const IC3_SCOPE: &str = "Teams.AccessAsUser.All";
 const DEFAULT_HOST: &str = "go-eu.trouter.teams.microsoft.com";
@@ -495,7 +495,8 @@ fn realtime_event_category(event: &RealtimeEvent) -> &'static str {
 
 struct Connection {
     socket: Socket,
-    token: String,
+    credential: TeamsTransportCredential,
+    account_kind: crate::domain::account::AccountKind,
     endpoint_id: String,
     calling_registration_id: String,
     registrar_url: String,
@@ -842,29 +843,33 @@ async fn connect(
 ) -> Result<Connection, String> {
     #[cfg(feature = "dev-profiling")]
     let token_started = Instant::now();
-    let mut token = match auth.access_token(IC3_RESOURCE, IC3_SCOPE).await {
-        Ok(token) => {
-            realtime_profile!(
-                debug,
-                stage = "connection_token_ready",
-                elapsed_us = token_started.elapsed().as_micros() as u64,
-                outcome = "ok",
-                "realtime access token prepared"
-            );
-            token
-        }
-        Err(error) => {
-            realtime_profile!(
-                warn,
-                stage = "connection_token_ready",
-                elapsed_us = token_started.elapsed().as_micros() as u64,
-                outcome = "error",
-                error_code = error.code,
-                "realtime access token request failed"
-            );
-            return Err(format!("token:{}: {}", error.code, short(&error.message)));
-        }
-    };
+    let account_kind = auth.account_kind();
+    let mut credential =
+        match acquire_transport_credential(auth, authz_cache, IC3_RESOURCE, IC3_SCOPE, false, None)
+            .await
+        {
+            Ok(credential) => {
+                realtime_profile!(
+                    debug,
+                    stage = "connection_token_ready",
+                    elapsed_us = token_started.elapsed().as_micros() as u64,
+                    outcome = "ok",
+                    "realtime access token prepared"
+                );
+                credential
+            }
+            Err(error) => {
+                realtime_profile!(
+                    warn,
+                    stage = "connection_token_ready",
+                    elapsed_us = token_started.elapsed().as_micros() as u64,
+                    outcome = "error",
+                    error_code = error.code,
+                    "realtime access token request failed"
+                );
+                return Err(format!("token:{}: {}", error.code, short(&error.message)));
+            }
+        };
     #[cfg(feature = "dev-profiling")]
     let authz_started = Instant::now();
     let authz = authz_cache.get(auth).await.ok();
@@ -916,8 +921,17 @@ async fn connect(
             // reconnect. A second service rejection remains an access error.
             #[cfg(feature = "dev-profiling")]
             let refresh_started = Instant::now();
-            token = match auth.refresh_access_token(IC3_RESOURCE, IC3_SCOPE).await {
-                Ok(token) => {
+            credential = match acquire_transport_credential(
+                auth,
+                authz_cache,
+                IC3_RESOURCE,
+                IC3_SCOPE,
+                true,
+                None,
+            )
+            .await
+            {
+                Ok(credential) => {
                     realtime_profile!(
                         debug,
                         stage = "connection_token_refresh",
@@ -925,7 +939,7 @@ async fn connect(
                         outcome = "ok",
                         "realtime access token refreshed"
                     );
-                    token
+                    credential
                 }
                 Err(error) => {
                     realtime_profile!(
@@ -979,7 +993,8 @@ async fn connect(
     );
     Ok(Connection {
         socket,
-        token,
+        credential,
+        account_kind,
         endpoint_id,
         calling_registration_id,
         registrar_url,
@@ -1565,11 +1580,18 @@ async fn on_frame(
     tracing::Span::current().record("frame_kind", _frame_kind);
     match kind {
         '1' => {
-            let authenticate = json!({"name":"user.authenticate","args":[{"headers":{
-                "X-Ms-Test-User":"False",
-                "Authorization":format!("Bearer {}",connection.token),
-                "X-MS-Migration":"True"
-            }}]});
+            let headers = match &connection.credential {
+                TeamsTransportCredential::CommercialBearer(token) => json!({
+                    "X-Ms-Test-User": "False",
+                    "Authorization": format!("Bearer {token}"),
+                    "X-MS-Migration": "True"
+                }),
+                TeamsTransportCredential::ConsumerSkypeToken(token) => json!({
+                    "X-Ms-Test-User": "False",
+                    "X-Skypetoken": token
+                }),
+            };
+            let authenticate = json!({"name":"user.authenticate","args":[{"headers":headers}]});
             send(connection, format!("5:::{authenticate}")).await;
         }
         '2' => send(connection, "2::".into()).await,
@@ -1647,7 +1669,9 @@ async fn on_frame(
                     connection.ready = true;
                     connection.presence_lease_renewed_at = Some(Instant::now());
                     let endpoint = trouter_subpath(&connection.surl, "unifiedPresenceService");
-                    spawn_presence_subscribe_full(auth, connection, watched_presence_ids);
+                    if auth.capabilities().enterprise_presence {
+                        spawn_presence_subscribe_full(auth, connection, watched_presence_ids);
+                    }
                     events.send(RealtimeEvent::EndpointConnected {
                         endpoint_id: connection.endpoint_id.clone(),
                         surl: connection.surl.clone(),
@@ -1676,13 +1700,19 @@ async fn on_frame(
                     if !connection.surl.is_empty() {
                         let rereg_client = client.clone();
                         let registrar_url = connection.registrar_url.clone();
-                        let token = connection.token.clone();
+                        let credential = connection.credential.clone();
+                        let account_kind = connection.account_kind;
                         let body =
                             build_cdl_registration_body(&connection.endpoint_id, &connection.surl);
                         tokio::spawn(async move {
-                            let _ =
-                                registration_request(&rereg_client, &registrar_url, &token, &body)
-                                    .await;
+                            let _ = registration_request(
+                                &rereg_client,
+                                &registrar_url,
+                                &credential,
+                                account_kind,
+                                &body,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -2021,28 +2051,49 @@ async fn post_registration(
     connection: &mut Connection,
     body: &Value,
 ) -> Result<(), String> {
-    let mut response =
-        registration_request(client, &connection.registrar_url, &connection.token, body).await?;
-    if let Some(refreshed) = auth
-        .retry_token_for_http_challenge(
-            response.status(),
-            response.headers(),
-            IC3_RESOURCE,
-            IC3_SCOPE,
-        )
-        .await
-        .map_err(|error| error.message)?
-    {
-        connection.token = refreshed;
-        response = registration_request(client, &connection.registrar_url, &connection.token, body)
-            .await?;
-    } else if response.status().as_u16() == 403 {
-        connection.token = auth
-            .refresh_access_token(IC3_RESOURCE, IC3_SCOPE)
+    let mut response = registration_request(
+        client,
+        &connection.registrar_url,
+        &connection.credential,
+        connection.account_kind,
+        body,
+    )
+    .await?;
+    if connection.account_kind == crate::domain::account::AccountKind::WorkOrSchool {
+        if let Some(refreshed) = auth
+            .retry_token_for_http_challenge(
+                response.status(),
+                response.headers(),
+                IC3_RESOURCE,
+                IC3_SCOPE,
+            )
             .await
-            .map_err(|error| error.message)?;
-        response = registration_request(client, &connection.registrar_url, &connection.token, body)
+            .map_err(|error| error.message)?
+        {
+            connection.credential = TeamsTransportCredential::CommercialBearer(refreshed);
+            response = registration_request(
+                client,
+                &connection.registrar_url,
+                &connection.credential,
+                connection.account_kind,
+                body,
+            )
             .await?;
+        } else if response.status().as_u16() == 403 {
+            let refreshed = auth
+                .refresh_access_token(IC3_RESOURCE, IC3_SCOPE)
+                .await
+                .map_err(|error| error.message)?;
+            connection.credential = TeamsTransportCredential::CommercialBearer(refreshed);
+            response = registration_request(
+                client,
+                &connection.registrar_url,
+                &connection.credential,
+                connection.account_kind,
+                body,
+            )
+            .await?;
+        }
     }
     if !response.status().is_success() {
         note_realtime_auth_rejection(auth, response.status().as_u16(), "registrar");
@@ -2055,16 +2106,19 @@ async fn post_registration(
 async fn registration_request(
     client: &reqwest::Client,
     registrar_url: &str,
-    token: &str,
+    credential: &TeamsTransportCredential,
+    account_kind: crate::domain::account::AccountKind,
     body: &Value,
 ) -> Result<reqwest::Response, String> {
-    client
-        .post(registrar_url)
-        .bearer_auth(token)
-        .header("Origin", TEAMS_ORIGIN)
-        .header("X-MS-Migration", "True")
+    let mut request = credential
+        .apply_to_registrar_request(client.post(registrar_url))
+        .header("Origin", transport_origin(account_kind))
         .header("Accept", "application/json, text/javascript")
-        .json(body)
+        .json(body);
+    if account_kind == crate::domain::account::AccountKind::WorkOrSchool {
+        request = request.header("X-MS-Migration", "True");
+    }
+    request
         .send_traced()
         .await
         .map_err(|error| format!("registrar_network: {}", short(&error.to_string())))
@@ -2074,16 +2128,14 @@ async fn unregister(client: &reqwest::Client, connection: &Connection) {
     let base = connection.registrar_url.trim_end_matches('/');
     for reg_id in [&connection.endpoint_id, &connection.calling_registration_id] {
         let url = format!("{base}/{reg_id}");
-        let _ = timeout(
-            Duration::from_secs(5),
-            client
-                .delete(url)
-                .bearer_auth(&connection.token)
-                .header("Origin", TEAMS_ORIGIN)
-                .header("X-MS-Migration", "True")
-                .send_traced(),
-        )
-        .await;
+        let mut request = connection
+            .credential
+            .apply_to_registrar_request(client.delete(url))
+            .header("Origin", transport_origin(connection.account_kind));
+        if connection.account_kind == crate::domain::account::AccountKind::WorkOrSchool {
+            request = request.header("X-MS-Migration", "True");
+        }
+        let _ = timeout(Duration::from_secs(5), request.send_traced()).await;
     }
 }
 
@@ -2955,7 +3007,8 @@ mod tests {
         call_routes.insert("callAgent/call-99/".to_owned(), call_tx);
         let mut connection = Connection {
             socket,
-            token: "test-token".into(),
+            credential: TeamsTransportCredential::CommercialBearer("test-token".into()),
+            account_kind: crate::domain::account::AccountKind::WorkOrSchool,
             endpoint_id: "test-endpoint".into(),
             calling_registration_id: "test-calling-reg".into(),
             registrar_url: REGISTRAR.to_owned(),

@@ -304,6 +304,9 @@ impl ChatView {
         message: &ChatMessage,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if message.delivery_state == "deleted" {
+            return div().into_any_element();
+        }
         let theme = self.theme;
         let locale = self.locale;
         let tone = if theme.variant == crate::ui::theme::ThemeVariant::HighContrast {
@@ -650,6 +653,31 @@ impl ChatView {
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
+        for active_region in &mut self.message_reaction_hover_regions {
+            if let Some(active) = *active_region
+                && self
+                    .messages
+                    .get(active)
+                    .is_none_or(|message| message.delivery_state == "deleted")
+            {
+                *active_region = None;
+            }
+        }
+        if self.message_hovered_index.is_some_and(|active| {
+            self.messages
+                .get(active)
+                .is_none_or(|message| message.delivery_state == "deleted")
+        }) {
+            self.message_hovered_index = None;
+            self.reaction_hovered_emoji = None;
+        }
+        if self
+            .messages
+            .get(index)
+            .is_none_or(|message| message.delivery_state == "deleted")
+        {
+            return;
+        }
         if self
             .reaction_picker_message_index
             .is_some_and(|active| active != index)
@@ -775,11 +803,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let index = self.reaction_picker_message_index?;
-        let Some(message) = self
-            .messages
-            .get(index)
-            .filter(|message| Some(&message.id) == self.reaction_picker_message_id.as_ref())
-        else {
+        let Some(message) = self.messages.get(index).filter(|message| {
+            Some(&message.id) == self.reaction_picker_message_id.as_ref()
+                && message.delivery_state == "sent"
+        }) else {
             self.close_reaction_picker(cx);
             return None;
         };

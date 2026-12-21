@@ -111,6 +111,7 @@ pub(in crate::application::meeting_call) fn open_local_video_pipeline(
     generation: u64,
     source: VideoSourceId,
     video_effects_enabled: bool,
+    is_current: &impl Fn() -> bool,
 ) -> Result<
     (
         Box<dyn VideoCaptureSession>,
@@ -126,10 +127,13 @@ pub(in crate::application::meeting_call) fn open_local_video_pipeline(
         // preview (or a join lease) already runs the camera, the meeting
         // attaches to that session instead of opening a second one.
         (LocalVideoKind::Camera, VideoSourceId::DefaultCamera) => Box::new(
-            crate::infrastructure::local::camera_capture_hub::acquire(None)?,
+            crate::infrastructure::local::camera_capture_hub::acquire_if_current(None, is_current)?,
         ),
         (LocalVideoKind::Camera, VideoSourceId::Camera(id)) => Box::new(
-            crate::infrastructure::local::camera_capture_hub::acquire(Some(id))?,
+            crate::infrastructure::local::camera_capture_hub::acquire_if_current(
+                Some(id),
+                is_current,
+            )?,
         ),
         _ => video
             .start_capture(VideoCaptureRequest {
@@ -141,6 +145,10 @@ pub(in crate::application::meeting_call) fn open_local_video_pipeline(
     };
     let startup_deadline = StdInstant::now() + Duration::from_secs(5);
     let first_frame = loop {
+        if !is_current() {
+            let _ = capture.stop();
+            return Err("video capture was cancelled".into());
+        }
         if let Some(frame) = capture
             .try_next_frame()
             .map_err(|error| error.to_string())?

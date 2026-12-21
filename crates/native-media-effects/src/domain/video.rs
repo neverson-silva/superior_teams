@@ -24,6 +24,30 @@ impl BlurIntensity {
             Self::High => 19,
         }
     }
+
+    /// Standard Gaussian sigma combined from the legacy blur passes for the
+    /// current frame width. The 640px reference keeps low-resolution previews
+    /// from becoming overly soft while preserving the existing strength on HD
+    /// camera frames.
+    pub fn sigma_px(self, frame_width: u32) -> f32 {
+        let scale = (frame_width as f32 / 640.0).clamp(0.5, 2.5);
+        match self {
+            Self::Off => 0.0,
+            Self::Low => (3.0 * scale).clamp(1.5, 5.0),
+            Self::Medium => {
+                let first = (4.0 * scale).clamp(2.0, 6.5);
+                let second = (4.5 * scale).clamp(2.0, 6.5);
+                let stride = if frame_width >= 960 { 2.0 } else { 1.0 };
+                (first * first + (second * stride) * (second * stride)).sqrt()
+            }
+            Self::High => {
+                let first = (5.5 * scale).clamp(2.5, 8.5);
+                let second = (6.5 * scale).clamp(2.5, 8.5);
+                let stride = if frame_width >= 960 { 2.0 } else { 1.0 };
+                (first * first + (second * stride) * (second * stride)).sqrt()
+            }
+        }
+    }
 }
 
 /// Virtual background mode.

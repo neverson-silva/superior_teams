@@ -48,10 +48,14 @@ câmera, microfone e gravação de tela em sequência. O macOS guarda as decisõ
 Depois de uma recusa, você pode liberar o acesso nos Ajustes do Sistema.
 Algumas versões do macOS pedem para reabrir o app após liberar a gravação de tela.
 
-No Linux, os banners usam o serviço `org.freedesktop.Notifications` da sessão.
-A resposta no próprio banner e o histórico dependem do suporte desse serviço.
-Quando o desktop oferece apenas botões, **Responder** abre o chat e foca seu
-campo de mensagem. O pacote Linux deve instalar
+No Linux, o app escolhe a posição pelo ambiente gráfico. O GNOME apresenta
+um banner personalizado por vez e mantém os demais em fila. Com a extensão
+opcional, os avisos aguardam a liberação do centro superior. Sem a extensão,
+aparecem no canto inferior direito. Desktops sem posição conhecida e falhas
+de apresentação usam o serviço `org.freedesktop.Notifications` da sessão.
+Quando o desktop oferece
+apenas botões, **Responder** abre o chat e foca seu campo de mensagem. O
+pacote Linux deve instalar
 [`com.superiorteams.SuperiorTeams.desktop`](packaging/com.superiorteams.SuperiorTeams.desktop)
 na pasta de aplicações do desktop para associar o indicador ao launcher.
 

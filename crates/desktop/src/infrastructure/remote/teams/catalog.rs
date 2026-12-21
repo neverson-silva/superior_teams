@@ -67,7 +67,10 @@ fn startup_avatar_cache_keys(
         .flat_map(|chat| chat.avatar_members.iter().take(4))
     {
         let user_id = crate::infrastructure::remote::teams::profile_photo_key(&member.user_id);
-        let profile_id = uuid::Uuid::parse_str(&user_id).is_ok() || user_id.starts_with("28:");
+        let profile_id = uuid::Uuid::parse_str(&user_id).is_ok()
+            || user_id.starts_with("28:")
+            || user_id.starts_with("8:live:")
+            || user_id.starts_with("live:");
         if profile_id && seen_users.insert(user_id.clone()) {
             avatar_ids.push(user_id);
             if avatar_ids.len() >= 128 {
@@ -102,18 +105,34 @@ fn add_startup_avatar_candidate<'a>(
 
 impl StartupData {
     pub async fn fetch_current_user_profile(&self) -> Result<CurrentUserProfile, AppError> {
-        let profile: GraphProfile = self
-            .get_json(
+        match self
+            .get_json::<GraphProfile>(
                 "/me?$select=id,displayName,mail,userPrincipalName",
                 "User.Read",
             )
-            .await?;
-        Ok(CurrentUserProfile {
-            id: profile.id,
-            display_name: profile.display_name,
-            mail: profile.mail,
-            user_principal_name: profile.user_principal_name,
-        })
+            .await
+        {
+            Ok(profile) => Ok(CurrentUserProfile {
+                id: profile.id,
+                display_name: profile.display_name,
+                mail: profile.mail,
+                user_principal_name: profile.user_principal_name,
+            }),
+            Err(error)
+                if self.auth.account_kind() == crate::domain::account::AccountKind::Personal =>
+            {
+                let snap = self.authz_cache.get(&self.auth).await.map_err(|_| error)?;
+                super::transport::consumer_profile_from_skype_token(&snap.skype_token).ok_or_else(
+                    || {
+                        AppError::new(
+                            "account_identity_missing",
+                            "Não foi possível identificar a conta Microsoft pessoal.",
+                        )
+                    },
+                )
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolves account identity and hydrates the local snapshot before any
@@ -164,24 +183,13 @@ impl StartupData {
                 &operation,
                 "source=graph_me",
             );
-            let profile: GraphProfile = self
-                .get_json(
-                    "/me?$select=id,displayName,mail,userPrincipalName",
-                    "User.Read",
-                )
-                .await?;
+            let profile = self.fetch_current_user_profile().await?;
             crate::startup_trace::event(
                 "session_identity_lookup_completed",
                 startup_generation,
                 &operation,
                 "identity_resolved=true source=graph_me",
             );
-            let profile = CurrentUserProfile {
-                id: profile.id,
-                display_name: profile.display_name,
-                mail: profile.mail,
-                user_principal_name: profile.user_principal_name,
-            };
             crate::startup_trace::event(
                 "database_initialization_started",
                 startup_generation,

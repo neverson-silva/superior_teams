@@ -12,6 +12,7 @@ use gpui::{
     SharedString, Window, div, img, point, prelude::*, px, rgb, size,
 };
 
+use crate::domain::account::{AccountCapabilities, AccountKind, AccountProfileRecord};
 use crate::domain::teams::Organization;
 use crate::ui::{
     assets::fluent_icon,
@@ -30,6 +31,7 @@ pub enum AccountMenuPage {
     StatusMessage,
     ChatList,
     Organizations,
+    Accounts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +48,13 @@ pub enum AccountMenuIntent {
     SignOut,
     ShowAccount,
     ConnectAnotherAccount,
+    SwitchAccount {
+        profile_id: String,
+    },
+    RemoveAccount {
+        profile_id: String,
+    },
+    ManageAccounts,
     SwitchOrganization {
         tenant_id: String,
     },
@@ -124,6 +133,9 @@ pub struct AccountMenuView {
     show_meeting_chats: bool,
     organizations: Vec<Organization>,
     active_organization_id: Option<String>,
+    account_profiles: Vec<AccountProfileRecord>,
+    active_profile_id: String,
+    account_capabilities: AccountCapabilities,
     /// Posição Y (coordenadas de janela) do último clique em uma linha.
     /// Usada para ancorar o submenu à linha que o abriu, como no Teams.
     last_click_y: f32,
@@ -185,6 +197,10 @@ impl AccountMenuView {
             organizations: Vec::new(),
             active_organization_id: crate::infrastructure::local::instance_tenant()
                 .map(str::to_owned),
+            account_profiles: Vec::new(),
+            active_profile_id: crate::infrastructure::local::instance_profile().to_owned(),
+            account_capabilities: crate::infrastructure::local::instance_account_kind()
+                .capabilities(),
             last_click_y: 0.,
             submenu_top: None,
         }
@@ -207,6 +223,19 @@ impl AccountMenuView {
     ) {
         self.organizations = organizations;
         self.active_organization_id = active_tenant_id;
+        cx.notify();
+    }
+
+    pub fn set_account_profiles(
+        &mut self,
+        profiles: Vec<AccountProfileRecord>,
+        active_profile_id: String,
+        capabilities: AccountCapabilities,
+        cx: &mut Context<Self>,
+    ) {
+        self.account_profiles = profiles;
+        self.active_profile_id = active_profile_id;
+        self.account_capabilities = capabilities;
         cx.notify();
     }
 
@@ -374,8 +403,14 @@ impl AccountMenuView {
             viewport_width - ACCOUNT_MENU_WIDTH_POINTS - 10.
         };
         let available_home_height = (viewport_height - 72.).max(240.);
+        let has_extra_rows = (self.authenticated
+            && self.account_capabilities.organizations_switcher
+            && self.organizations.len() > 1)
+            || self.account_profiles.len() > 1;
         let home_height: f32 = (if self.authenticated {
-            372.0_f32
+            if has_extra_rows { 416.0_f32 } else { 372.0_f32 }
+        } else if self.account_profiles.len() > 1 {
+            190.0_f32
         } else {
             147.0_f32
         })
@@ -394,6 +429,7 @@ impl AccountMenuView {
             AccountMenuPage::StatusMessage => 360.0_f32,
             AccountMenuPage::ChatList => 188.0_f32,
             AccountMenuPage::Organizations => 240.0_f32,
+            AccountMenuPage::Accounts => 280.0_f32,
         }
         .min((viewport_height - 20.).max(120.));
         let submenu_top = if is_linux {
@@ -1037,88 +1073,98 @@ impl AccountMenuView {
                             ),
                     ),
             )
-            .when(authenticated, |this| {
-                this.child(
-                    div().w_full().px(px(8.)).pb(px(8.)).child(
-                        self.row(
-                            cx,
-                            "account-menu-status",
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(avatar_presence_badge(
-                                    theme,
-                                    &self.presence,
-                                    PresenceBadgeVariant::AccountMenuStatus,
-                                    menu_surface,
-                                ))
-                                .into_any_element(),
-                            SharedString::from(self.presence_label.clone()),
-                            true,
-                            self.page == AccountMenuPage::Presence,
-                            Rc::new(|this, cx| {
-                                this.show_page(AccountMenuPage::Presence, cx);
-                                this.emit(AccountMenuIntent::OpenPage(AccountMenuPage::Presence));
-                                cx.notify();
-                            }),
+            .when(
+                authenticated && self.account_capabilities.enterprise_presence,
+                |this| {
+                    this.child(
+                        div().w_full().px(px(8.)).pb(px(8.)).child(
+                            self.row(
+                                cx,
+                                "account-menu-status",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(avatar_presence_badge(
+                                        theme,
+                                        &self.presence,
+                                        PresenceBadgeVariant::AccountMenuStatus,
+                                        menu_surface,
+                                    ))
+                                    .into_any_element(),
+                                SharedString::from(self.presence_label.clone()),
+                                true,
+                                self.page == AccountMenuPage::Presence,
+                                Rc::new(|this, cx| {
+                                    this.show_page(AccountMenuPage::Presence, cx);
+                                    this.emit(AccountMenuIntent::OpenPage(
+                                        AccountMenuPage::Presence,
+                                    ));
+                                    cx.notify();
+                                }),
+                            ),
                         ),
-                    ),
-                )
-            })
-            .when(authenticated, |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px(px(8.))
-                        .pb(px(8.))
-                        .child(self.row(
-                            cx,
-                            "account-menu-notifications",
-                            fluent_icon("AlertRegular", self.icon_tone(), 16.),
-                            tr(locale, "top-bar.pauseNotifications", "Pausar notificações"),
-                            true,
-                            self.page == AccountMenuPage::Notifications,
-                            Rc::new(|this, cx| {
-                                this.show_page(AccountMenuPage::Notifications, cx);
-                                this.emit(AccountMenuIntent::OpenPage(
-                                    AccountMenuPage::Notifications,
-                                ));
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.row(
-                            cx,
-                            "account-menu-work-location",
-                            fluent_icon("HomeRegular", self.icon_tone(), 16.),
-                            work_label,
-                            true,
-                            self.page == AccountMenuPage::WorkLocation,
-                            Rc::new(|this, cx| {
-                                this.show_page(AccountMenuPage::WorkLocation, cx);
-                                this.emit(AccountMenuIntent::OpenPage(
-                                    AccountMenuPage::WorkLocation,
-                                ));
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.row(
-                            cx,
-                            "account-menu-status-message",
-                            fluent_icon("ChatRegular", self.icon_tone(), 16.),
-                            status_label,
-                            true,
-                            self.page == AccountMenuPage::StatusMessage,
-                            Rc::new(|this, cx| {
-                                this.show_page(AccountMenuPage::StatusMessage, cx);
-                                this.emit(AccountMenuIntent::OpenPage(
-                                    AccountMenuPage::StatusMessage,
-                                ));
-                                cx.notify();
-                            }),
-                        )),
-                )
-            })
+                    )
+                },
+            )
+            .when(
+                authenticated && self.account_capabilities.enterprise_presence,
+                |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .px(px(8.))
+                            .pb(px(8.))
+                            .child(self.row(
+                                cx,
+                                "account-menu-notifications",
+                                fluent_icon("AlertRegular", self.icon_tone(), 16.),
+                                tr(locale, "top-bar.pauseNotifications", "Pausar notificações"),
+                                true,
+                                self.page == AccountMenuPage::Notifications,
+                                Rc::new(|this, cx| {
+                                    this.show_page(AccountMenuPage::Notifications, cx);
+                                    this.emit(AccountMenuIntent::OpenPage(
+                                        AccountMenuPage::Notifications,
+                                    ));
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(self.account_capabilities.work_location, |column| {
+                                column.child(self.row(
+                                    cx,
+                                    "account-menu-work-location",
+                                    fluent_icon("HomeRegular", self.icon_tone(), 16.),
+                                    work_label,
+                                    true,
+                                    self.page == AccountMenuPage::WorkLocation,
+                                    Rc::new(|this, cx| {
+                                        this.show_page(AccountMenuPage::WorkLocation, cx);
+                                        this.emit(AccountMenuIntent::OpenPage(
+                                            AccountMenuPage::WorkLocation,
+                                        ));
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(self.row(
+                                cx,
+                                "account-menu-status-message",
+                                fluent_icon("ChatRegular", self.icon_tone(), 16.),
+                                status_label,
+                                true,
+                                self.page == AccountMenuPage::StatusMessage,
+                                Rc::new(|this, cx| {
+                                    this.show_page(AccountMenuPage::StatusMessage, cx);
+                                    this.emit(AccountMenuIntent::OpenPage(
+                                        AccountMenuPage::StatusMessage,
+                                    ));
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                },
+            )
             .when(authenticated, |this| {
                 this.child(div().w_full().px(px(8.)).pb(px(8.)).child(self.row(
                     cx,
@@ -1134,17 +1180,37 @@ impl AccountMenuView {
                     }),
                 )))
             })
-            .when(authenticated && self.organizations.len() > 1, |this| {
+            .when(
+                authenticated
+                    && self.account_capabilities.organizations_switcher
+                    && self.organizations.len() > 1,
+                |this| {
+                    this.child(div().w_full().px(px(8.)).pb(px(8.)).child(self.row(
+                        cx,
+                        "account-menu-organizations",
+                        fluent_icon("BuildingRegular", self.icon_tone(), 16.),
+                        tr(locale, "top-bar.organizations", "Organizações"),
+                        true,
+                        self.page == AccountMenuPage::Organizations,
+                        Rc::new(|this, cx| {
+                            this.show_page(AccountMenuPage::Organizations, cx);
+                            this.emit(AccountMenuIntent::OpenPage(AccountMenuPage::Organizations));
+                            cx.notify();
+                        }),
+                    )))
+                },
+            )
+            .when(self.account_profiles.len() > 1, |this| {
                 this.child(div().w_full().px(px(8.)).pb(px(8.)).child(self.row(
                     cx,
-                    "account-menu-organizations",
-                    fluent_icon("BuildingRegular", self.icon_tone(), 16.),
-                    tr(locale, "top-bar.organizations", "Organizações"),
+                    "account-menu-accounts",
+                    fluent_icon("PeopleRegular", self.icon_tone(), 16.),
+                    tr(locale, "top-bar.accounts", "Contas conectadas"),
                     true,
-                    self.page == AccountMenuPage::Organizations,
+                    self.page == AccountMenuPage::Accounts,
                     Rc::new(|this, cx| {
-                        this.show_page(AccountMenuPage::Organizations, cx);
-                        this.emit(AccountMenuIntent::OpenPage(AccountMenuPage::Organizations));
+                        this.show_page(AccountMenuPage::Accounts, cx);
+                        this.emit(AccountMenuIntent::OpenPage(AccountMenuPage::Accounts));
                         cx.notify();
                     }),
                 )))
@@ -1188,6 +1254,7 @@ impl AccountMenuView {
             }
             AccountMenuPage::ChatList => tr(locale, "top-bar.chatListSettings", "Lista de chats"),
             AccountMenuPage::Organizations => tr(locale, "top-bar.organizations", "Organizações"),
+            AccountMenuPage::Accounts => tr(locale, "top-bar.accounts", "Contas conectadas"),
             AccountMenuPage::Home => SharedString::from(String::new()),
         };
         let mut presence_rows: Vec<AnyElement> = Vec::new();
@@ -1279,6 +1346,139 @@ impl AccountMenuView {
                         cx.notify();
                     }),
                 )
+            })
+            .collect::<Vec<_>>();
+        let account_rows = self
+            .account_profiles
+            .iter()
+            .map(|profile| {
+                let is_active = profile.profile_id == self.active_profile_id;
+                let profile_id = profile.profile_id.clone();
+                let switch_id = profile_id.clone();
+                let remove_id = profile_id.clone();
+                let primary = profile
+                    .primary_label()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if profile.pending_login {
+                            tr(
+                                locale,
+                                "settings.accounts.pendingLogin",
+                                "Aguardando login…",
+                            )
+                            .to_string()
+                        } else {
+                            tr(locale, "top-bar.microsoftAccount", "Conta Microsoft").to_string()
+                        }
+                    });
+                let kind_suffix = match profile.account_kind {
+                    AccountKind::WorkOrSchool => {
+                        tr(locale, "accounts.kind.workOrSchoolShort", "Trabalho/Escola")
+                    }
+                    AccountKind::Personal => tr(locale, "accounts.kind.personal", "Pessoal"),
+                };
+                let subtitle = profile
+                    .secondary_label()
+                    .map(|email| format!("{email} · {kind_suffix}"))
+                    .unwrap_or_else(|| kind_suffix.to_string());
+                let fill = if is_active {
+                    theme.color("brandWash")
+                } else {
+                    theme.color("transparent")
+                };
+                let hover_fill = rgb(theme.color_rgb("surface2"));
+                div()
+                    .id(SharedString::from(format!(
+                        "account-menu-profile-{profile_id}"
+                    )))
+                    .w_full()
+                    .min_h(px(40.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .bg(fill)
+                    .hover(|style| style.bg(hover_fill))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "account-menu-switch-{switch_id}"
+                            )))
+                            .min_w(px(0.))
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .child(div().w(px(18.)).flex_none().child(fluent_icon(
+                                if is_active {
+                                    "CheckmarkCircleRegular"
+                                } else {
+                                    "PersonRegular"
+                                },
+                                self.icon_tone(),
+                                15.,
+                            )))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .font_weight(if is_active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::NORMAL
+                                            })
+                                            .child(SharedString::from(primary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(SharedString::from(subtitle)),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !is_active {
+                                    this.emit(AccountMenuIntent::SwitchAccount {
+                                        profile_id: switch_id.clone(),
+                                    });
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(!is_active, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "account-menu-remove-{remove_id}"
+                                )))
+                                .size(px(24.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme.color_rgb("surface3"))))
+                                .child(fluent_icon("DeleteRegular", self.icon_tone(), 13.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.emit(AccountMenuIntent::RemoveAccount {
+                                        profile_id: remove_id.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .into_any_element()
             })
             .collect::<Vec<_>>();
         div()
@@ -1557,6 +1757,26 @@ impl AccountMenuView {
                     })
                     .when(self.page == AccountMenuPage::Organizations, |this| {
                         this.children(organization_rows)
+                    })
+                    .when(self.page == AccountMenuPage::Accounts, |this| {
+                        this.children(account_rows).child(
+                            div()
+                                .mt(px(6.))
+                                .pt(px(6.))
+                                .border_t_1()
+                                .border_color(rgb(theme.line))
+                                .child(self.sub_row(
+                                    cx,
+                                    "account-menu-manage-accounts",
+                                    fluent_icon("Settings24Regular", self.icon_tone(), 15.),
+                                    tr(locale, "top-bar.manageAccounts", "Gerenciar contas"),
+                                    false,
+                                    Rc::new(|this, cx| {
+                                        this.emit(AccountMenuIntent::ManageAccounts);
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
                     })
                     .when(
                         self.page == AccountMenuPage::Organizations

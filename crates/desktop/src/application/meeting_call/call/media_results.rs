@@ -125,13 +125,7 @@ impl MeetingCall {
                                         &updates,
                                     );
                                 }
-                                let _ = updates.send(MeetingCallUpdate {
-                                    kind: "mediaState".into(),
-                                    data: json!({
-                                        "microphoneEnabled": false,
-                                        "cameraEnabled": local_camera_enabled,
-                                    }),
-                                });
+                                self.publish_local_media_state(local_camera_enabled, &updates);
                                 match self.microphone_state_request(false) {
                                     Ok((url, body, sequence)) => spawn_microphone_state_request(
                                         revision,
@@ -219,13 +213,7 @@ impl MeetingCall {
                                             &updates,
                                         );
                                     }
-                                    let _ = updates.send(MeetingCallUpdate {
-                                        kind: "mediaState".into(),
-                                        data: json!({
-                                            "microphoneEnabled": false,
-                                            "cameraEnabled": local_camera_enabled,
-                                        }),
-                                    });
+                                    self.publish_local_media_state(local_camera_enabled, &updates);
                                     // The timeout may have happened after Teams
                                     // applied the unmute. Reconcile with a newer,
                                     // explicit mute while keeping the local gate closed.
@@ -261,13 +249,7 @@ impl MeetingCall {
                             self.set_participant_speaking(&local_participant_id, false, &updates);
                         }
                         self.set_local_participant_muted(true, &updates);
-                        let _ = updates.send(MeetingCallUpdate {
-                            kind: "mediaState".into(),
-                            data: json!({
-                                "microphoneEnabled": false,
-                                "cameraEnabled": local_camera_enabled,
-                            }),
-                        });
+                        self.publish_local_media_state(local_camera_enabled, &updates);
                         if let Ok((url, body, sequence)) = self.microphone_state_request(false) {
                             spawn_microphone_state_request(
                                 revision,
@@ -305,13 +287,7 @@ impl MeetingCall {
                         local_camera_enabled = false;
                         self.set_local_camera_enabled(false, &updates);
                         updates.remove_participant_video_frame(&local_participant_id);
-                        let _ = updates.send(MeetingCallUpdate {
-                            kind: "mediaState".into(),
-                            data: json!({
-                                "microphoneEnabled": self.microphone_enabled,
-                                "cameraEnabled": false,
-                            }),
-                        });
+                        self.publish_local_media_state(false, &updates);
                         if rtc_connected
                             && let Ok((url, body, mid, request_id)) =
                                 self.camera_direction_request(false)
@@ -390,13 +366,7 @@ impl MeetingCall {
                                     camera_rtp_gate.store(false, Ordering::Release);
                                 }
                                 self.set_local_camera_enabled(true, &updates);
-                                let _ = updates.send(MeetingCallUpdate {
-                                    kind: "mediaState".into(),
-                                    data: json!({
-                                        "microphoneEnabled": self.microphone_enabled,
-                                        "cameraEnabled": true,
-                                    }),
-                                });
+                                self.publish_local_media_state(true, &updates);
                             }
                             Err(detail) => {
                                 #[cfg(target_os = "linux")]
@@ -427,13 +397,7 @@ impl MeetingCall {
                                     .store(local_camera_generation, Ordering::Release);
                                 self.set_local_camera_enabled(false, &updates);
                                 updates.remove_participant_video_frame(&local_participant_id);
-                                let _ = updates.send(MeetingCallUpdate {
-                                    kind: "mediaState".into(),
-                                    data: json!({
-                                        "microphoneEnabled": self.microphone_enabled,
-                                        "cameraEnabled": false,
-                                    }),
-                                });
+                                self.publish_local_media_state(false, &updates);
                                 let _ = updates.send(MeetingCallUpdate {
                                     kind: "issue".into(),
                                     data: json!({"code":"meeting_camera","detail":detail}),
@@ -540,13 +504,7 @@ impl MeetingCall {
                                     local_camera_enabled = false;
                                     self.set_local_camera_enabled(false, &updates);
                                     updates.remove_participant_video_frame(&local_participant_id);
-                                    let _ = updates.send(MeetingCallUpdate {
-                                        kind: "mediaState".into(),
-                                        data: json!({
-                                            "microphoneEnabled": self.microphone_enabled,
-                                            "cameraEnabled": false,
-                                        }),
-                                    });
+                                    self.publish_local_media_state(false, &updates);
                                     camera_revision = camera_revision.wrapping_add(1).max(1);
                                     if rtc_connected
                                         && let Ok((url, body, mid, request_id)) =

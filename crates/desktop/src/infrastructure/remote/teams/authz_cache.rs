@@ -13,15 +13,21 @@ use std::{
 use serde_json::Value;
 
 use crate::auth::AuthService;
+use crate::domain::account::{
+    AccountKind, COMMERCIAL_AUTHZ_URL, COMMERCIAL_ORIGIN, CONSUMER_AUTHZ_URL, CONSUMER_ORIGIN,
+};
 
-pub const DEFAULT_AUTHZ_URL: &str = "https://teams.cloud.microsoft/api/authsvc/v1.0/authz";
-const TEAMS_ORIGIN: &str = "https://teams.cloud.microsoft";
+pub const DEFAULT_AUTHZ_URL: &str = COMMERCIAL_AUTHZ_URL;
 const SPACES_RESOURCE: &str = "https://api.spaces.skype.com";
 const SPACES_SCOPE: &str = "authorization.readwrite";
 const DEFAULT_TTL: Duration = Duration::from_secs(45 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(120);
 const MIN_TTL: Duration = Duration::from_secs(30);
-const TROUTER_DOMAIN: &str = ".trouter.teams.microsoft.com";
+const TROUTER_DOMAINS: &[&str] = &[
+    ".trouter.teams.microsoft.com",
+    ".trouter.skype.com",
+    ".trouter.io",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthzSnapshot {
@@ -29,6 +35,7 @@ pub struct AuthzSnapshot {
     pub calling_trouter_host: Option<String>,
     pub middle_tier_url: Option<String>,
     pub chat_service_url: Option<String>,
+    pub chat_service_aggregator_url: Option<String>,
     pub registrar_url: Option<String>,
     pub mt_region: String,
     pub expires_at: Instant,
@@ -42,7 +49,7 @@ impl AuthzSnapshot {
 
 #[derive(Clone)]
 pub struct AuthzRegionCache {
-    authz_url: String,
+    authz_url_override: Option<String>,
     http: reqwest::Client,
     slot: Arc<tokio::sync::Mutex<Option<AuthzSnapshot>>>,
 }
@@ -55,14 +62,35 @@ impl Default for AuthzRegionCache {
 
 impl AuthzRegionCache {
     pub fn new() -> Self {
-        Self::with_url(DEFAULT_AUTHZ_URL)
+        Self {
+            authz_url_override: None,
+            http: crate::infrastructure::remote::shared_http_client(),
+            slot: Arc::new(tokio::sync::Mutex::new(None)),
+        }
     }
 
     pub fn with_url(authz_url: impl Into<String>) -> Self {
         Self {
-            authz_url: authz_url.into(),
+            authz_url_override: Some(authz_url.into()),
             http: crate::infrastructure::remote::shared_http_client(),
             slot: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
+    fn endpoint_for(&self, kind: AccountKind) -> (&str, &'static str, bool) {
+        if let Some(override_url) = self.authz_url_override.as_deref() {
+            return (
+                override_url,
+                match kind {
+                    AccountKind::WorkOrSchool => COMMERCIAL_ORIGIN,
+                    AccountKind::Personal => CONSUMER_ORIGIN,
+                },
+                kind == AccountKind::WorkOrSchool,
+            );
+        }
+        match kind {
+            AccountKind::WorkOrSchool => (COMMERCIAL_AUTHZ_URL, COMMERCIAL_ORIGIN, true),
+            AccountKind::Personal => (CONSUMER_AUTHZ_URL, CONSUMER_ORIGIN, false),
         }
     }
 
@@ -93,11 +121,12 @@ impl AuthzRegionCache {
         if let Some(existing) = guard.as_ref().filter(|snap| snap.is_valid(now)) {
             return Ok(existing.clone());
         }
+        let kind = auth.account_kind();
         let token = auth
             .access_token(SPACES_RESOURCE, SPACES_SCOPE)
             .await
             .map_err(|error| format!("access_token:{}", error.code))?;
-        let snapshot = match self.fetch_with_bearer(&token).await {
+        let snapshot = match self.fetch_with_bearer(&token, kind).await {
             Ok(snapshot) => snapshot,
             Err(AuthzFetchError::Challenge { status, claims }) => {
                 let refreshed = auth
@@ -108,7 +137,7 @@ impl AuthzRegionCache {
                     )
                     .await
                     .map_err(|error| format!("access_token:{}", error.code))?;
-                match self.fetch_with_bearer(&refreshed).await {
+                match self.fetch_with_bearer(&refreshed, kind).await {
                     Ok(snapshot) => snapshot,
                     Err(AuthzFetchError::Challenge {
                         status: retry_status,
@@ -132,12 +161,13 @@ impl AuthzRegionCache {
     pub async fn force_refresh(&self, auth: &AuthService) -> Result<AuthzSnapshot, String> {
         let mut guard = self.slot.lock().await;
         *guard = None;
+        let kind = auth.account_kind();
         let token = auth
             .refresh_access_token(SPACES_RESOURCE, SPACES_SCOPE)
             .await
             .map_err(|error| format!("access_token:{}", error.code))?;
         let snapshot = self
-            .fetch_with_bearer(&token)
+            .fetch_with_bearer(&token, kind)
             .await
             .map_err(|err| match err {
                 AuthzFetchError::Challenge { status, .. } => {
@@ -153,18 +183,23 @@ impl AuthzRegionCache {
     async fn fetch_with_bearer(
         &self,
         bearer_token: &str,
+        kind: AccountKind,
     ) -> Result<AuthzSnapshot, AuthzFetchError> {
-        let response = self
+        let (authz_url, origin, include_migration_header) = self.endpoint_for(kind);
+        let mut request = self
             .http
-            .post(&self.authz_url)
+            .post(authz_url)
             .bearer_auth(bearer_token)
-            .header("Origin", TEAMS_ORIGIN)
-            .header("X-MS-Migration", "True")
+            .header("Origin", origin)
             // The Teams authz endpoint rejects an empty POST without an
             // explicit body length (HTTP 411). Keep the request body empty,
             // but make its zero length unambiguous to HTTP/1 intermediaries.
             .header(reqwest::header::CONTENT_LENGTH, "0")
-            .body(Vec::new())
+            .body(Vec::new());
+        if include_migration_header {
+            request = request.header("X-MS-Migration", "True");
+        }
+        let response = request
             .send_traced()
             .await
             .map_err(|_| AuthzFetchError::Other(String::from("authz_transport")))?;
@@ -236,6 +271,12 @@ pub fn parse_authz_response(body: &Value, now: Instant) -> Result<AuthzSnapshot,
         .map(|s| s.trim_end_matches('/').to_owned())
         .filter(|s| !s.is_empty());
 
+    let chat_service_aggregator_url = body
+        .pointer("/regionGtms/chatServiceAggregator")
+        .and_then(Value::as_str)
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+
     let registrar_url = body
         .pointer("/regionGtms/calling_registrarUrl")
         .and_then(Value::as_str)
@@ -252,6 +293,7 @@ pub fn parse_authz_response(body: &Value, now: Instant) -> Result<AuthzSnapshot,
         calling_trouter_host,
         middle_tier_url,
         chat_service_url,
+        chat_service_aggregator_url,
         registrar_url,
         mt_region,
         expires_at: now + ttl,
@@ -271,8 +313,9 @@ fn extract_mt_region(middle_tier_url: &str) -> Option<String> {
 }
 
 pub fn is_valid_trouter_host(host: &str) -> bool {
-    host.len() > TROUTER_DOMAIN.len()
-        && host.ends_with(TROUTER_DOMAIN)
+    TROUTER_DOMAINS
+        .iter()
+        .any(|domain| host.len() > domain.len() && host.ends_with(domain))
         && host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
@@ -350,7 +393,10 @@ mod tests {
         });
 
         let cache = AuthzRegionCache::with_url(format!("http://{addr}/api/authsvc/v1.0/authz"));
-        let snap = cache.fetch_with_bearer("aad-token").await.unwrap();
+        let snap = cache
+            .fetch_with_bearer("aad-token", AccountKind::WorkOrSchool)
+            .await
+            .unwrap();
         assert_eq!(snap.skype_token, "mock-skype");
         assert_eq!(
             snap.calling_trouter_host.as_deref(),

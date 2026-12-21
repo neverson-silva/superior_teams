@@ -341,10 +341,6 @@ pub(super) fn load_chat_pins(this: Pin<&mut backend_model::AppBackend>, chat_id:
                     error.code,
                     error.message,
                 );
-                eprintln!(
-                    "[chat-pins] refresh failed code={} detail={}",
-                    error.code, error.message
-                );
             }
         }
     });

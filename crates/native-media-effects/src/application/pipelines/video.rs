@@ -61,9 +61,12 @@ pub struct VideoPipelineOrchestrator {
     shared: Arc<SharedVideoState>,
     cached_mask: Option<SegmentationMask>,
     cached_frame_dims: Option<(u32, u32)>,
+    previous_blur_mask: Option<(u64, u64, u32, u32, SegmentationMask)>,
     adaptive_quality: AdaptiveQualityController,
     #[cfg(debug_assertions)]
     previous: Option<(u64, u64, Instant, Instant)>,
+    #[cfg(debug_assertions)]
+    diagnostic_previous: Option<(u64, u64)>,
     #[cfg(debug_assertions)]
     debug_raw_mask: Option<SegmentationMask>,
     #[cfg(debug_assertions)]
@@ -84,9 +87,12 @@ impl VideoPipelineOrchestrator {
             shared,
             cached_mask: None,
             cached_frame_dims: None,
+            previous_blur_mask: None,
             adaptive_quality,
             #[cfg(debug_assertions)]
             previous: None,
+            #[cfg(debug_assertions)]
+            diagnostic_previous: None,
             #[cfg(debug_assertions)]
             debug_raw_mask: None,
             #[cfg(debug_assertions)]
@@ -126,9 +132,61 @@ impl VideoPipelineOrchestrator {
             .map(|g| g.clone())
             .unwrap_or_default();
 
+        #[cfg(debug_assertions)]
+        let capture_diagnostics = config.requires_segmentation()
+            && crate::adapters::outbound::video::diagnostics::begin_frame(
+                frame.metadata().sequence,
+            );
+        #[cfg(debug_assertions)]
+        if capture_diagnostics {
+            crate::adapters::outbound::video::diagnostics::capture_frame(
+                frame.metadata().sequence,
+                "01-camera-effect-input",
+                &frame,
+            );
+            crate::adapters::outbound::video::diagnostics::record_metric(
+                frame.metadata().sequence,
+                "segmentation_provider",
+                format!("{:?}", self.segmenter.backend()),
+            );
+            crate::adapters::outbound::video::diagnostics::record_metric(
+                frame.metadata().sequence,
+                "frame_dimensions",
+                format!(
+                    "{}x{}",
+                    frame.metadata().format.width,
+                    frame.metadata().format.height
+                ),
+            );
+            if let Some((previous_sequence, previous_timestamp)) = self.diagnostic_previous
+                && frame.metadata().sequence > previous_sequence
+                && frame.metadata().timestamp_ns > previous_timestamp
+            {
+                let gap = frame.metadata().sequence - previous_sequence - 1;
+                let elapsed_ns = frame.metadata().timestamp_ns - previous_timestamp;
+                crate::adapters::outbound::video::diagnostics::record_metric(
+                    frame.metadata().sequence,
+                    "source_fps",
+                    format!(
+                        "{:.2}",
+                        (frame.metadata().sequence - previous_sequence) as f64 * 1e9
+                            / elapsed_ns as f64
+                    ),
+                );
+                crate::adapters::outbound::video::diagnostics::record_metric(
+                    frame.metadata().sequence,
+                    "frames_skipped_before_effects",
+                    gap,
+                );
+            }
+            self.diagnostic_previous =
+                Some((frame.metadata().sequence, frame.metadata().timestamp_ns));
+        }
+
         if config.is_bypass() {
             self.cached_mask = None;
             self.cached_frame_dims = None;
+            self.previous_blur_mask = None;
             #[cfg(debug_assertions)]
             {
                 self.debug_raw_mask = None;
@@ -167,7 +225,16 @@ impl VideoPipelineOrchestrator {
                     active_quality
                 },
             );
-            match self.obtain_mask(&frame, &config) {
+            #[cfg(debug_assertions)]
+            let segment_total_started = Instant::now();
+            let mask_result = self.obtain_mask(&frame, &config);
+            #[cfg(debug_assertions)]
+            crate::adapters::outbound::video::diagnostics::record_timing(
+                frame.metadata().sequence,
+                "segmentation_temporal_total",
+                segment_total_started.elapsed().as_micros() as u64,
+            );
+            match mask_result {
                 Ok(mask) => Some(mask),
                 Err(err) => {
                     if config.mask_policy.fail_closed {
@@ -193,6 +260,7 @@ impl VideoPipelineOrchestrator {
                                 (frame.metadata().format.width as usize)
                                     * (frame.metadata().format.height as usize)
                             ],
+                            probabilities: None,
                         };
                         return self
                             .compositor
@@ -233,8 +301,23 @@ impl VideoPipelineOrchestrator {
 
         #[cfg(debug_assertions)]
         let inferred = Instant::now();
+        #[cfg(debug_assertions)]
+        let pipeline_sequence = frame.metadata().sequence;
         let result = self.compositor.compose(frame, mask.as_ref(), &config);
         let elapsed_us = start.elapsed().as_micros() as u64;
+        #[cfg(debug_assertions)]
+        if capture_diagnostics {
+            crate::adapters::outbound::video::diagnostics::record_timing(
+                pipeline_sequence,
+                "pipeline_total",
+                elapsed_us,
+            );
+            crate::adapters::outbound::video::diagnostics::record_metric(
+                pipeline_sequence,
+                "compositor_provider",
+                format!("{:?}", self.compositor.backend()),
+            );
+        }
 
         let active_backend = if config.requires_segmentation() {
             self.segmenter.backend()
@@ -244,6 +327,14 @@ impl VideoPipelineOrchestrator {
 
         match result {
             Ok(out_frame) => {
+                #[cfg(debug_assertions)]
+                if capture_diagnostics {
+                    crate::adapters::outbound::video::diagnostics::capture_frame(
+                        out_frame.metadata().sequence,
+                        "09-composited-encoder-ready",
+                        &out_frame,
+                    );
+                }
                 if let Ok(mut status) = self.shared.status.lock() {
                     *status = EffectStatus::Active {
                         backend: active_backend,
@@ -338,9 +429,11 @@ impl VideoPipelineOrchestrator {
     pub fn reset(&mut self) {
         self.cached_mask = None;
         self.cached_frame_dims = None;
+        self.previous_blur_mask = None;
         #[cfg(debug_assertions)]
         {
             self.previous = None;
+            self.diagnostic_previous = None;
             self.debug_raw_mask = None;
             self.debug_stabilized_mask = None;
         }
@@ -407,15 +500,49 @@ impl VideoPipelineOrchestrator {
         #[cfg(debug_assertions)]
         let raw_fresh = fresh.clone();
 
+        #[cfg(debug_assertions)]
+        {
+            crate::adapters::outbound::video::diagnostics::capture_mask(
+                meta.sequence,
+                "03-mask-probability-raw",
+                &raw_fresh,
+            );
+            crate::adapters::outbound::video::diagnostics::record_metric(
+                meta.sequence,
+                "mask_dimensions",
+                format!("{}x{}", raw_fresh.width, raw_fresh.height),
+            );
+            crate::adapters::outbound::video::diagnostics::capture_upscaled_mask(
+                meta.sequence,
+                "04-mask-bilinear-upscaled",
+                &raw_fresh,
+                width,
+                height,
+            );
+        }
+
         if fresh.timestamp_ns != meta.timestamp_ns {
             return Err(EffectsError::InferenceFailed(
                 "mask timestamp differs from input".into(),
             ));
         }
-        if !blur
-            && let Some(prev) = &self.cached_mask
+        let temporal_previous = if blur {
+            self.previous_blur_mask.as_ref().and_then(
+                |(sequence, timestamp_ns, previous_width, previous_height, previous_mask)| {
+                    (meta.sequence > *sequence
+                        && meta.sequence - *sequence <= 2
+                        && meta.timestamp_ns > *timestamp_ns
+                        && meta.timestamp_ns - *timestamp_ns <= 100_000_000
+                        && width == *previous_width
+                        && height == *previous_height)
+                        .then_some(previous_mask)
+                },
+            )
+        } else {
+            self.cached_mask.as_ref()
+        };
+        if let Some(prev) = temporal_previous
             && meta.timestamp_ns > prev.timestamp_ns
-            && self.cached_frame_dims == Some((width, height))
             && !fresh.is_alpha_matte
             && !prev.is_alpha_matte
             && prev.width == fresh.width
@@ -427,16 +554,21 @@ impl VideoPipelineOrchestrator {
             // and shoulders while reacting immediately to fast head/hand motion
             // without ghosting trails.
             let base_alpha = config.mask_policy.temporal_smoothing.clamp(0.0, 0.9);
-            for (cur, old) in fresh.data.iter_mut().zip(prev.data.iter()) {
-                let c = *cur as f32;
-                let o = *old as f32;
-                let diff = (c - o).abs() / 255.0;
-                // Smoothly drop temporal weight when per-pixel motion exceeds 8%..32%.
-                let t = ((diff - 0.08) / 0.24).clamp(0.0, 1.0);
-                let motion_factor = 1.0 - (t * t * (3.0 - 2.0 * t));
-                let alpha = base_alpha * motion_factor;
-                let blended = c * (1.0 - alpha) + o * alpha;
-                *cur = blended.round().clamp(0.0, 255.0) as u8;
+            if let (Some(current), Some(previous)) =
+                (fresh.probabilities.as_mut(), prev.probabilities.as_ref())
+            {
+                for (cur, old) in current.iter_mut().zip(previous) {
+                    *cur = temporal_blend_probability(*cur, *old, base_alpha);
+                }
+                for (data, probability) in fresh.data.iter_mut().zip(current.iter()) {
+                    *data = (probability * 255.0).round() as u8;
+                }
+            } else {
+                for (cur, old) in fresh.data.iter_mut().zip(prev.data.iter()) {
+                    let c = f32::from(*cur) / 255.0;
+                    let o = f32::from(*old) / 255.0;
+                    *cur = (temporal_blend_probability(c, o, base_alpha) * 255.0).round() as u8;
+                }
             }
         }
 
@@ -445,12 +577,48 @@ impl VideoPipelineOrchestrator {
         }
         self.cached_mask = (!blur && !fresh.is_alpha_matte).then(|| fresh.clone());
         self.cached_frame_dims = Some((width, height));
+        self.previous_blur_mask = (blur && !fresh.is_alpha_matte).then(|| {
+            (
+                meta.sequence,
+                meta.timestamp_ns,
+                width,
+                height,
+                fresh.clone(),
+            )
+        });
         #[cfg(debug_assertions)]
         {
+            crate::adapters::outbound::video::diagnostics::capture_mask(
+                meta.sequence,
+                "06-mask-temporal-stabilized",
+                &fresh,
+            );
             self.debug_raw_mask = Some(raw_fresh);
             self.debug_stabilized_mask = Some(fresh.clone());
         }
         Ok(fresh)
+    }
+}
+
+fn temporal_blend_probability(current: f32, previous: f32, base_alpha: f32) -> f32 {
+    let diff = (current - previous).abs();
+    // Smoothly drop temporal weight when per-pixel motion exceeds 8%..32%.
+    let t = ((diff - 0.08) / 0.24).clamp(0.0, 1.0);
+    let motion_factor = 1.0 - (t * t * (3.0 - 2.0 * t));
+    let alpha = base_alpha * motion_factor;
+    current * (1.0 - alpha) + previous * alpha
+}
+
+#[cfg(test)]
+mod temporal_mask_tests {
+    use super::temporal_blend_probability;
+
+    #[test]
+    fn temporal_blend_dampens_small_jitter_and_does_not_lag_large_motion() {
+        let stabilized = temporal_blend_probability(0.51, 0.49, 0.25);
+        assert!((stabilized - 0.505).abs() < 0.001);
+        assert_eq!(temporal_blend_probability(1.0, 0.0, 0.25), 1.0);
+        assert_eq!(temporal_blend_probability(0.0, 1.0, 0.25), 0.0);
     }
 }
 

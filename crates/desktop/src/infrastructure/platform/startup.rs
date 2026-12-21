@@ -21,14 +21,29 @@ pub(crate) fn set_auto_start(enabled: bool, start_in_background: bool) -> Result
     Err("A inicialização automática não é suportada neste sistema.".to_owned())
 }
 
-fn startup_identity() -> String {
-    let mut value = format!(
-        "superior-teams-{}",
-        crate::infrastructure::local::instance_profile()
-    );
-    if let Some(tenant) = crate::infrastructure::local::instance_tenant() {
+pub(crate) fn remove_auto_start_for_profile(profile_id: &str) -> Result<(), String> {
+    let identity = startup_identity_for(profile_id, None);
+    #[cfg(target_os = "macos")]
+    {
+        return macos::remove_for_identity(&identity);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::remove_for_identity(&identity);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return windows::remove_for_identity(&identity);
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+fn startup_identity_for(profile: &str, tenant: Option<&str>) -> String {
+    let mut value = format!("superior-teams-{profile}");
+    if let Some(tenant) = tenant {
         value.push('-');
-        value.push_str(&tenant);
+        value.push_str(tenant);
     }
     value
         .chars()
@@ -42,13 +57,20 @@ fn startup_identity() -> String {
         .collect()
 }
 
+fn startup_identity() -> String {
+    startup_identity_for(
+        crate::infrastructure::local::instance_profile(),
+        crate::infrastructure::local::instance_tenant(),
+    )
+}
+
 fn launch_arguments(start_in_background: bool) -> Vec<String> {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let mut result = Vec::new();
     let mut index = 0;
     while index < arguments.len() {
         let option = arguments[index].to_string_lossy();
-        if matches!(option.as_ref(), "--profile" | "--tenant") {
+        if matches!(option.as_ref(), "--profile" | "--tenant" | "--account-kind") {
             if let Some(value) = arguments.get(index + 1) {
                 result.push(option.into_owned());
                 result.push(value.to_string_lossy().into_owned());
@@ -112,14 +134,35 @@ fn windows_command_arg(value: &str) -> String {
 mod macos {
     use super::*;
 
-    fn launch_agent_path() -> Result<PathBuf, String> {
+    fn launch_agent_path_for(identity: &str) -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| "O diretório pessoal não está disponível.".to_owned())?;
-        Ok(home.join("Library").join("LaunchAgents").join(format!(
-            "com.superiorteams.{}.plist",
-            super::startup_identity()
-        )))
+        Ok(home
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("com.superiorteams.{identity}.plist")))
+    }
+
+    fn launch_agent_path() -> Result<PathBuf, String> {
+        launch_agent_path_for(&super::startup_identity())
+    }
+
+    pub(super) fn remove_for_identity(identity: &str) -> Result<(), String> {
+        let path = launch_agent_path_for(identity)?;
+        if let Ok(domain) = gui_domain() {
+            let service_target = format!("{domain}/com.superiorteams.{identity}");
+            let _ = Command::new("launchctl")
+                .args(["disable", &service_target])
+                .output();
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Não foi possível remover o item de início: {error}"
+            )),
+        }
     }
 
     fn gui_domain() -> Result<String, String> {
@@ -205,14 +248,27 @@ mod macos {
 mod linux {
     use super::*;
 
-    fn autostart_path() -> Result<PathBuf, String> {
+    fn autostart_path_for(identity: &str) -> Result<PathBuf, String> {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .ok_or_else(|| "O diretório de configuração não está disponível.".to_owned())?;
-        Ok(config
-            .join("autostart")
-            .join(format!("{}.desktop", super::startup_identity())))
+        Ok(config.join("autostart").join(format!("{identity}.desktop")))
+    }
+
+    fn autostart_path() -> Result<PathBuf, String> {
+        autostart_path_for(&super::startup_identity())
+    }
+
+    pub(super) fn remove_for_identity(identity: &str) -> Result<(), String> {
+        let path = autostart_path_for(identity)?;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Não foi possível remover o item de início: {error}"
+            )),
+        }
     }
 
     pub(super) fn set(enabled: bool, start_in_background: bool) -> Result<(), String> {
@@ -253,6 +309,23 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
+
+    pub(super) fn remove_for_identity(identity: &str) -> Result<(), String> {
+        const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let output = Command::new("reg.exe")
+            .args(["delete", RUN_KEY, "/v", identity, "/f"])
+            .output()
+            .map_err(|error| format!("Não foi possível remover o item de início: {error}"))?;
+        if output.status.success()
+            || String::from_utf8_lossy(&output.stderr).contains("unable to find")
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "O Registro não removeu o item de início: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 
     pub(super) fn set(enabled: bool, start_in_background: bool) -> Result<(), String> {
         const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";

@@ -35,6 +35,7 @@ impl AppRoot {
             self.incoming_native_fallback_id = None;
             return;
         };
+        self.close_incoming_call_tests(cx);
         let suppressed = dnd || self.dismissed_incoming_id.as_deref() == Some(&data.call_id);
         if suppressed {
             self.close_incoming_notification(cx);
@@ -70,6 +71,12 @@ impl AppRoot {
             }
         } else {
             self.incoming_ringtone = None;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::ui::windowing::notification_policy::uses_gnome_banner_queue() {
+            self.close_incoming_notification(cx);
+            self.incoming_native_fallback_id = Some(data.call_id.clone());
+            return;
         }
         if self.incoming_notification_id.as_deref() == Some(&data.call_id) {
             if let Some(window) = self.incoming_notification {

@@ -23,10 +23,56 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-pub(crate) const NOTIFICATION_SURFACE_WIDTH: f32 = 360.;
+pub(crate) const NOTIFICATION_SURFACE_WIDTH: f32 = 405.05;
+pub(crate) const NOTIFICATION_CARD_HEIGHT: f32 = 214.;
+pub(crate) const MEETING_TOAST_WIDTH: f32 = 300.;
+pub(crate) const MEETING_TOAST_HEIGHT: f32 = 218.;
+pub(crate) const MEETING_TOAST_RADIUS: f32 = 17.;
+pub(crate) const MEETING_TOAST_FOOTER_HEIGHT: f32 = 52.;
+pub(crate) const MEETING_TOAST_CIRCLE_SIZE: f32 = 60.;
+pub(crate) const MEETING_TOAST_ICON_SIZE: f32 = 24.;
+pub(crate) const MEETING_TOAST_BLUR_BG: u32 = 0x6f6696c4;
+pub(crate) const MEETING_TOAST_CIRCLE_BG: u32 = 0xf0f0f5;
+pub(crate) const MEETING_TOAST_ICON_COLOR: u32 = 0x242424;
+pub(crate) const MEETING_TOAST_TEXT_COLOR: u32 = 0xffffff;
+pub(crate) const MEETING_TOAST_SUBTITLE_COLOR: u32 = 0xebe9f4;
+pub(crate) const NOTIFICATION_CARD_BACKGROUND: u32 = 0x44468A;
+pub(crate) const MEETING_TOAST_SOLID_BG: u32 = NOTIFICATION_CARD_BACKGROUND;
+pub(crate) const NOTIFICATION_REPLY_BACKGROUND: u32 = 0x353766;
+pub(crate) const NOTIFICATION_TEXT: u32 = 0xFFFFFF;
+pub(crate) const NOTIFICATION_BORDER: u32 = 0x54568F;
+
+#[derive(Clone, Copy)]
+pub(crate) struct NotificationPalette {
+    pub card: u32,
+    pub reply: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub border: u32,
+}
+
+pub(crate) const fn notification_palette(theme: Theme) -> NotificationPalette {
+    if matches!(theme.variant, ThemeVariant::HighContrast) {
+        NotificationPalette {
+            card: theme.surface,
+            reply: theme.background,
+            text: theme.text,
+            muted: theme.muted,
+            border: theme.line,
+        }
+    } else {
+        NotificationPalette {
+            card: NOTIFICATION_CARD_BACKGROUND,
+            reply: NOTIFICATION_REPLY_BACKGROUND,
+            text: NOTIFICATION_TEXT,
+            muted: NOTIFICATION_TEXT,
+            border: NOTIFICATION_BORDER,
+        }
+    }
+}
 const NOTIFICATION_SHADOW_INSET: f32 = 18.;
 const NOTIFICATION_AVATAR_SIZE: f32 = 48.;
-const NOTIFICATION_REPLY_HEIGHT: f32 = 36.;
+const NOTIFICATION_REPLY_HEIGHT: f32 = 42.;
 
 pub(crate) fn notification_window_size(notice: &Notice) -> (f32, f32) {
     let body_lines = if notice.preview_enabled || notice.call {
@@ -54,9 +100,14 @@ pub(crate) fn notification_window_size(notice: &Notice) -> (f32, f32) {
         + content_height
         + extra_height.map_or(0., |height| 10. + height)
         + 14.;
+    let card_height = if should_show_reply_input(notice) {
+        NOTIFICATION_CARD_HEIGHT
+    } else {
+        surface_height
+    };
     (
         NOTIFICATION_SURFACE_WIDTH + NOTIFICATION_SHADOW_INSET * 2.,
-        surface_height + NOTIFICATION_SHADOW_INSET * 2.,
+        card_height + NOTIFICATION_SHADOW_INSET * 2.,
     )
 }
 
@@ -135,6 +186,7 @@ pub(crate) struct DesktopNotificationView {
     reply_error: Option<String>,
     closing: bool,
     hovered: Arc<AtomicBool>,
+    test_notice: bool,
 }
 
 impl DesktopNotificationView {
@@ -145,11 +197,17 @@ impl DesktopNotificationView {
         position: NotificationPosition,
         avatar: Option<ImageSource>,
         events: UnboundedSender<DesktopEvent>,
+        test_notice: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let reply = Arc::new(Mutex::new(String::new()));
         let hovered = Arc::new(AtomicBool::new(false));
+        let palette = notification_palette(theme);
         let reply_input = if should_show_reply_input(&notice) {
+            let mut reply_theme = theme;
+            reply_theme.text = palette.text;
+            reply_theme.muted = palette.muted;
+            reply_theme.brand_bright = palette.text;
             let changed = Arc::clone(&reply);
             let submitted = Arc::clone(&reply);
             let sender = events.clone();
@@ -160,15 +218,15 @@ impl DesktopNotificationView {
             Some(cx.new(|input_cx| {
                 TeamTextField::new(
                     input_cx,
-                    theme,
+                    reply_theme,
                     locale,
                     "notification.quickReplyPlaceholder",
                     "Envie uma resposta rápida",
                     "",
                     Some(4000),
                     NOTIFICATION_REPLY_HEIGHT,
-                    theme.color("appBg"),
-                    theme.line,
+                    gpui::rgb(palette.reply),
+                    palette.reply,
                     true,
                     move |value, _| {
                         if let Ok(mut current) = changed.lock() {
@@ -218,6 +276,7 @@ impl DesktopNotificationView {
             reply_error: None,
             closing: false,
             hovered,
+            test_notice,
         }
     }
 
@@ -266,6 +325,9 @@ impl DesktopNotificationView {
     }
 
     fn set_hovered(&mut self, hovered: bool) {
+        if self.test_notice {
+            return;
+        }
         if self.hovered.load(Ordering::Acquire) == hovered {
             return;
         }
@@ -366,6 +428,7 @@ impl DesktopNotificationView {
     }
 
     fn render_action_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = notification_palette(self.theme);
         let actions = self
             .notice
             .actions
@@ -387,8 +450,8 @@ impl DesktopNotificationView {
             .gap(px(2.))
             .rounded(px(7.))
             .border_1()
-            .border_color(rgb(self.theme.line))
-            .bg(rgb(self.theme.surface2))
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.reply))
             .shadow(notification_shadow(self.theme))
             .children(actions.into_iter().map(|(action, label)| {
                 div()
@@ -400,9 +463,9 @@ impl DesktopNotificationView {
                     .px(px(8.))
                     .rounded(px(4.))
                     .text_size(px(13.))
-                    .text_color(rgb(self.theme.text))
+                    .text_color(rgb(palette.text))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(self.theme.background)))
+                    .hover(|style| style.bg(rgb(palette.card)))
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, _| this.dispatch(action)))
             }))
@@ -414,11 +477,12 @@ impl Render for DesktopNotificationView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.sender_name();
         let avatar = self.avatar(&name);
-        let background = self.theme.surface;
-        let border = self.theme.line;
-        let primary = self.theme.text;
-        let secondary = self.theme.muted;
-        let icon_tone = if self.theme.is_dark { "light" } else { "dark" };
+        let palette = notification_palette(self.theme);
+        let background = palette.card;
+        let border = palette.border;
+        let primary = palette.text;
+        let secondary = palette.muted;
+        let icon_tone = "white";
         let title = if self.notice.call && !self.notice.preview_enabled {
             tr(self.locale, "incoming.title", "Chamada recebida").to_string()
         } else {
@@ -446,7 +510,7 @@ impl Render for DesktopNotificationView {
                     .rounded(px(5.))
                     .text_color(rgb(secondary))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(self.theme.surface2)))
+                    .hover(|style| style.bg(rgb(palette.reply)))
                     .aria_label(tr(self.locale, "notification.moreActions", "Mais ações"))
                     .child(fluent_icon("MoreHorizontalRegular", icon_tone, 18.))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -466,7 +530,7 @@ impl Render for DesktopNotificationView {
                 .rounded(px(5.))
                 .text_color(rgb(secondary))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(self.theme.surface2)))
+                .hover(|style| style.bg(rgb(palette.reply)))
                 .aria_label(tr(
                     self.locale,
                     "notification.dismiss",
@@ -539,8 +603,8 @@ impl Render for DesktopNotificationView {
                 .h(px(NOTIFICATION_REPLY_HEIGHT))
                 .rounded(px(5.))
                 .border_1()
-                .border_color(rgb(border))
-                .bg(rgb(self.theme.background))
+                .border_color(rgb(palette.reply))
+                .bg(rgb(palette.reply))
                 .child(input)
                 .child(
                     div()
@@ -556,7 +620,7 @@ impl Render for DesktopNotificationView {
                         .rounded(px(4.))
                         .text_color(rgb(secondary))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(self.theme.surface2)))
+                        .hover(|style| style.bg(rgb(palette.card)))
                         .aria_label(tr(self.locale, "notification.sendReply", "Enviar resposta"))
                         .child(fluent_icon(
                             if self.reply_sending {
@@ -582,7 +646,7 @@ impl Render for DesktopNotificationView {
                 .line_height(px(12.))
                 .text_ellipsis()
                 .whitespace_nowrap()
-                .text_color(rgb(self.theme.danger))
+                .text_color(rgb(palette.text))
                 .child(error)
         });
 
@@ -613,7 +677,7 @@ impl Render for DesktopNotificationView {
                         .bg(rgb(if intent == "decline" {
                             self.theme.danger
                         } else {
-                            self.theme.brand
+                            palette.reply
                         }))
                         .text_size(px(12.))
                         .text_color(rgb(primary))
@@ -658,7 +722,7 @@ impl Render for DesktopNotificationView {
                             ))
                             .flex()
                             .flex_col()
-                            .gap(px(10.))
+                            .justify_between()
                             .px(px(14.))
                             .pt(px(14.))
                             .pb(px(14.))
@@ -774,6 +838,27 @@ mod tests {
 
         assert_eq!(hidden.0, visible.0);
         assert!(hidden.1 < visible.1);
+        assert!((visible.0 - NOTIFICATION_SHADOW_INSET * 2. - 405.05).abs() < 0.01);
+        assert!((visible.1 - NOTIFICATION_SHADOW_INSET * 2. - 214.).abs() < 0.01);
+    }
+
+    #[test]
+    fn branded_notification_palette_matches_the_approved_colors() {
+        let palette = notification_palette(Theme::from_variant(ThemeVariant::Dark));
+        assert_eq!(palette.card, 0x44468A);
+        assert_eq!(palette.reply, 0x353766);
+        assert_eq!(palette.text, 0xFFFFFF);
+        assert_eq!(palette.muted, 0xFFFFFF);
+    }
+
+    #[test]
+    fn high_contrast_notifications_keep_the_accessibility_palette() {
+        let theme = Theme::from_variant(ThemeVariant::HighContrast);
+        let palette = notification_palette(theme);
+        assert_eq!(palette.card, theme.surface);
+        assert_eq!(palette.reply, theme.background);
+        assert_eq!(palette.text, theme.text);
+        assert_eq!(palette.border, theme.line);
     }
 
     #[test]

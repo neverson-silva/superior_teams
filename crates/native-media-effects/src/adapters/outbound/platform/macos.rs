@@ -264,6 +264,7 @@ mod vision_impl {
                     height: mh as u32,
                     timestamp_ns: meta.timestamp_ns,
                     data: mask_data,
+                    probabilities: None,
                 })
             })
         }

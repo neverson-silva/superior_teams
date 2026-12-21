@@ -16,6 +16,9 @@ impl AppRoot {
             return;
         };
         self.close_meeting_toast(cx);
+        if reminder.is_test {
+            return;
+        }
         match action {
             MeetingToastAction::Join if !reminder.join_url.trim().is_empty() => {
                 self.open_prejoin_for_realtime_meeting(

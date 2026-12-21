@@ -1,6 +1,8 @@
 mod absence;
+mod accounts;
 mod devices;
 use crate::application::notifications::NotificationPreferences;
+pub(crate) use accounts::AccountsSettingsState;
 use gpui::{
     Context, FocusHandle, KeyDownEvent, MouseButton, ObjectFit, Render, RenderImage, ScrollHandle,
     SharedString, Window, div, prelude::*, px, rgb,
@@ -21,6 +23,26 @@ use crate::ui::{
     teams::TeamTextField,
     theme::{Theme, ThemeVariant},
 };
+
+const SETTINGS_HEADER_HEIGHT: f32 = 54.;
+
+// Paint after the scrollable body so its background cannot cover the shadow.
+fn settings_header_divider(theme: Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(px(SETTINGS_HEADER_HEIGHT))
+        .child(elevated_divider(
+            theme,
+            SurfaceEdge::Bottom,
+            SurfaceElevation::Subtle,
+            theme.chat_surface_recessed_divider(),
+            px(1.),
+            px(0.),
+        ))
+}
 
 #[derive(Clone, Copy)]
 struct SettingsPalette {
@@ -538,6 +560,8 @@ pub enum SettingsIntent {
     ChatPreviewsSelected(bool),
     NotificationsChanged(NotificationPreferences),
     TestNotificationRequested,
+    TestIncomingCallNotificationRequested,
+    TestMeetingStartedNotificationRequested,
     OpenNotificationSettingsRequested,
     GeneralSettingsChanged(GeneralSettingsChange),
     AppearanceSettingsChanged(AppearanceSettingsChange),
@@ -548,6 +572,12 @@ pub enum SettingsIntent {
     DeviceTestCallRequested,
     DeviceLocalAudioTestRequested,
     OpenCallReportsFolderRequested,
+    AccountsSelected,
+    AddAccountRequested(crate::domain::account::AccountKind),
+    OpenAccountRequested(String),
+    RemoveAccountRequested(String),
+    SwitchOrganizationRequested(String),
+    SignOutAccountRequested,
     #[cfg(target_os = "linux")]
     NativeTitlebarSelected(bool),
 }
@@ -570,6 +600,7 @@ pub struct SettingsPageView {
     device_call_report_available: bool,
     device_local_test_busy: bool,
     selected_section: SettingsSection,
+    accounts: accounts::AccountsSettingsState,
     absence: absence::AbsenceEditor,
     pub show_chat_previews: bool,
     pub(crate) notifications: NotificationPreferences,
@@ -609,6 +640,7 @@ pub struct SettingsPageView {
 enum SettingsSection {
     #[default]
     General,
+    Accounts,
     Appearance,
     Devices,
 }
@@ -811,6 +843,7 @@ impl SettingsPageView {
             device_call_report_available: false,
             device_local_test_busy: false,
             selected_section: SettingsSection::General,
+            accounts: accounts::AccountsSettingsState::default(),
             absence: absence::AbsenceEditor::default(),
             show_chat_previews: true,
             notifications: NotificationPreferences::default(),
@@ -847,6 +880,19 @@ impl SettingsPageView {
             highlighted_setting: None,
             pending_search_focus: None,
         }
+    }
+
+    pub fn open_accounts_section(&mut self, cx: &mut Context<Self>) {
+        if self.selected_section == SettingsSection::Devices
+            && self.is_device_camera_preview_running()
+        {
+            self.emit_intent(SettingsIntent::DeviceCameraPreview(false));
+        }
+        self.selected_section = SettingsSection::Accounts;
+        self.locale_menu_open = false;
+        self.theme_menu_open = false;
+        self.emit_intent(SettingsIntent::AccountsSelected);
+        cx.notify();
     }
 
     pub fn with_device_settings(
@@ -1439,7 +1485,66 @@ impl SettingsPageView {
                     ),
                 )
             });
-        card
+        let mut simulation_buttons = div().flex().flex_wrap().gap(px(8.));
+        for (id, key, fallback, icon, intent) in [
+            (
+                "notification-test-incoming-call",
+                "notification.testIncomingCallButton",
+                "Testar chamada recebida",
+                "CallRegular",
+                SettingsIntent::TestIncomingCallNotificationRequested,
+            ),
+            (
+                "notification-test-meeting-started",
+                "notification.testMeetingStartedButton",
+                "Testar reunião iniciada",
+                "CalendarLtrRegular",
+                SettingsIntent::TestMeetingStartedNotificationRequested,
+            ),
+        ] {
+            let keyboard_intent = intent.clone();
+            let label = tr(locale, key, fallback);
+            simulation_buttons = simulation_buttons.child(
+                div()
+                    .id(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(label.clone())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(7.))
+                    .h(px(34.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .bg(rgb(palette.input))
+                    .hover(|style| style.bg(rgb(palette.hover)))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme.text))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_color(rgb(theme.brand_bright)))
+                    .child(fluent_icon(icon, "regular", 16.))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.emit_intent(intent.clone());
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.emit_intent(keyboard_intent.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        card.child(
+            div().text_size(px(12.)).text_color(rgb(theme.muted))
+                .child(tr(locale, "notification.simulationHint", "Simule uma chamada recebida ou uma reunião iniciada. Nenhuma chamada real será feita.")),
+        ).child(simulation_buttons)
     }
 
     fn toggle_previews(&mut self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -3396,7 +3501,7 @@ impl Render for SettingsPageView {
                 ),
         );
 
-        let enter_space = self.settings_card(
+        let enter_space = self.settings_card_with_state(
             "WindowHeaderHorizontalRegular",
             self.text(
                 "settings.enterSpace.title",
@@ -3406,7 +3511,8 @@ impl Render for SettingsPageView {
                 "settings.enterSpace.description",
                 "Pressione uma tecla para abrir um item selecionado em listas.",
             ),
-            self.settings_row(
+            SettingsSectionState::Disabled,
+            self.settings_row_with_state(
                 self.text(
                     "settings.enterSpace.openContent",
                     "Abrir conteúdo com Enter ou Espaço",
@@ -3416,6 +3522,7 @@ impl Render for SettingsPageView {
                     "Indisponível no momento.",
                 ),
                 self.unavailable_control(self.text("settings.future", "Indisponível")),
+                SettingsSectionState::Disabled,
             ),
         );
 
@@ -3790,7 +3897,7 @@ impl Render for SettingsPageView {
         let sidebar_width = (window_width * 0.29)
             .clamp(232., 400.)
             .min(window_width * 0.4);
-        let header_height = px(54.);
+        let header_height = px(SETTINGS_HEADER_HEIGHT);
         let selected_section = self.selected_section;
         let has_search_results = !search_results.is_empty();
         let mut search_results_panel = div()
@@ -3872,6 +3979,19 @@ impl Render for SettingsPageView {
             this.theme_menu_open = false;
             cx.notify();
         }));
+        let accounts_nav = SettingsNavigationItem::render(
+            theme,
+            palette,
+            "settings-nav-accounts",
+            self.text("settings.accounts.title", "Contas"),
+            "PeopleRegular",
+            selected_section == SettingsSection::Accounts,
+        )
+        .mx(px(10.))
+        .mt(px(5.))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_accounts_section(cx);
+        }));
         let appearance_nav = SettingsNavigationItem::render(
             theme,
             palette,
@@ -3915,6 +4035,7 @@ impl Render for SettingsPageView {
             cx.notify();
         }));
         let sidebar = div()
+            .relative()
             .w(px(sidebar_width))
             .h_full()
             .flex_none()
@@ -3935,15 +4056,7 @@ impl Render for SettingsPageView {
                     .text_size(px(18.))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(palette.text))
-                    .child(self.text("settings.settings", "Configurações"))
-                    .child(elevated_divider(
-                        theme,
-                        SurfaceEdge::Bottom,
-                        SurfaceElevation::Subtle,
-                        palette.border,
-                        px(1.),
-                        px(0.),
-                    )),
+                    .child(self.text("settings.settings", "Configurações")),
             )
             .child(
                 div()
@@ -3957,8 +4070,10 @@ impl Render for SettingsPageView {
                 sidebar.child(search_results_panel)
             })
             .child(general_nav)
+            .child(accounts_nav)
             .child(appearance_nav)
-            .child(devices_nav);
+            .child(devices_nav)
+            .child(settings_header_divider(theme));
 
         let general_page_header = div()
             .h(header_height)
@@ -3971,15 +4086,7 @@ impl Render for SettingsPageView {
             .text_size(px(18.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(palette.text))
-            .child(self.text("settings.general", "Geral"))
-            .child(elevated_divider(
-                theme,
-                SurfaceEdge::Bottom,
-                SurfaceElevation::Subtle,
-                palette.border,
-                px(1.),
-                px(0.),
-            ));
+            .child(self.text("settings.general", "Geral"));
 
         let general_page_content = div()
             .id("settings-general-content")
@@ -4038,15 +4145,7 @@ impl Render for SettingsPageView {
             .text_size(px(18.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(palette.text))
-            .child(self.text("settings.appearance", "Aparência"))
-            .child(elevated_divider(
-                theme,
-                SurfaceEdge::Bottom,
-                SurfaceElevation::Subtle,
-                palette.border,
-                px(1.),
-                px(0.),
-            ));
+            .child(self.text("settings.appearance", "Aparência"));
 
         let appearance_page_content = div()
             .id("settings-appearance-content")
@@ -4093,20 +4192,15 @@ impl Render for SettingsPageView {
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(palette.text))
             .child(self.text("settings.devices.title", "Dispositivos"))
-            .child(self.render_devices_header_action(palette, cx))
-            .child(elevated_divider(
-                theme,
-                SurfaceEdge::Bottom,
-                SurfaceElevation::Subtle,
-                palette.border,
-                px(1.),
-                px(0.),
-            ));
+            .child(self.render_devices_header_action(palette, cx));
         let devices_available_width = (window_width - sidebar_width).min(1160.).max(320.);
         let devices_page_content = self.render_device_settings(devices_available_width, cx);
 
         let (page_header, page_content): (gpui::AnyElement, gpui::AnyElement) =
-            if selected_section == SettingsSection::Devices {
+            if selected_section == SettingsSection::Accounts {
+                let (header, content) = self.render_accounts_settings(cx);
+                (header.into_any_element(), content.into_any_element())
+            } else if selected_section == SettingsSection::Devices {
                 (
                     devices_page_header.into_any_element(),
                     devices_page_content.into_any_element(),
@@ -4128,6 +4222,7 @@ impl Render for SettingsPageView {
             };
 
         let body = div()
+            .relative()
             .flex_1()
             .min_w(px(0.))
             .h_full()
@@ -4135,7 +4230,8 @@ impl Render for SettingsPageView {
             .flex_col()
             .bg(rgb(palette.background))
             .child(page_header)
-            .child(page_content);
+            .child(page_content)
+            .child(settings_header_divider(theme));
 
         div()
             .size_full()

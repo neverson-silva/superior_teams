@@ -8,7 +8,7 @@ use std::{
 use crate::ui::theme::Theme;
 use gpui::{AnyElement, IntoElement, img, prelude::*, px, rgb, svg};
 
-pub(super) fn asset_path(relative: &str) -> PathBuf {
+pub(crate) fn asset_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("assets")
         .join(relative)
@@ -45,7 +45,11 @@ pub fn fluent_icon(name: &str, tone: &str, size: f32) -> AnyElement {
     };
     let vector_file = canonical_fluent_file(file);
     let relative = format!("fluent/{vector_file}");
-    match fluent_asset_color(file) {
+    match if tone == "white" {
+        Some(0xFFFFFF)
+    } else {
+        fluent_asset_color(file)
+    } {
         Some(color) => vector_icon(&relative, color, size, false),
         None => img(asset_path(&relative)).size(px(size)).into_any_element(),
     }

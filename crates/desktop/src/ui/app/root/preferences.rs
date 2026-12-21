@@ -11,17 +11,11 @@ pub(super) fn locale_from_code(code: &str) -> Locale {
 }
 
 pub(super) fn preferences_path() -> Option<std::path::PathBuf> {
-    let profile = crate::infrastructure::local::instance_profile();
-    let app_name = if profile == "default" {
-        "Superior Teams".to_owned()
-    } else {
-        format!("Superior Teams {profile}")
-    };
-    let app_name = crate::infrastructure::local::instance_tenant()
-        .map(|tenant| format!("{app_name} tenant {tenant}"))
-        .unwrap_or(app_name);
-    directories::ProjectDirs::from("com", "SuperiorTeams", &app_name)
-        .map(|directories| directories.config_dir().join("preferences.json"))
+    crate::infrastructure::local::preferences_dir_for(
+        crate::infrastructure::local::instance_profile(),
+        crate::infrastructure::local::instance_tenant(),
+    )
+    .map(|directory| directory.join("preferences.json"))
 }
 
 pub(super) fn load_preferences() -> AppPreferences {

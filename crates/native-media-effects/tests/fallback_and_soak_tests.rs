@@ -80,6 +80,7 @@ fn mask_guided_auto_framing_zooms_around_detected_person() {
         height: 48,
         timestamp_ns: 33_333_333,
         data: mask_data,
+        probabilities: None,
     };
 
     let raw_bright_count = raw

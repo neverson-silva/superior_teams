@@ -37,15 +37,26 @@ pub(super) fn spawn_microphone_capture(
 pub(super) fn spawn_camera_capture(
     revision: u64,
     generation: u64,
+    current_camera_generation: &Arc<AtomicU64>,
+    previous_worker: Option<LocalVideoWorker>,
     camera_device_id: Option<String>,
     events: mpsc::Sender<LocalVideoEvent>,
     failures: mpsc::UnboundedSender<LocalVideoFailure>,
     media_effects: Option<Arc<native_media_effects::NativeMediaEffects>>,
     results: mpsc::UnboundedSender<MeetingMediaControlResult>,
 ) {
+    current_camera_generation.store(generation, Ordering::Release);
+    let current_camera_generation = current_camera_generation.clone();
     tokio::spawn(async move {
+        if let Some(worker) = previous_worker {
+            worker.stop().await;
+        }
+        if current_camera_generation.load(Ordering::Acquire) != generation || results.is_closed() {
+            return;
+        }
         let result = start_local_camera_worker(
             generation,
+            current_camera_generation,
             camera_device_id.as_deref(),
             events,
             failures,

@@ -158,6 +158,64 @@ fn replay() {
                 image::ColorType::L8,
             )
             .unwrap();
+            if let Some(probabilities) = m.probabilities.as_deref() {
+                let raw = probabilities
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect::<Vec<_>>();
+                std::fs::write(dir.join(format!("{i}-{name}-mask.f32le")), raw).unwrap();
+            }
+            let reference_path = dir.join(format!("{i}-reference.png"));
+            if reference_path.is_file() {
+                let reference = image::open(&reference_path).unwrap().to_luma8();
+                let reference = image::imageops::resize(
+                    &reference,
+                    m.width,
+                    m.height,
+                    image::imageops::FilterType::Nearest,
+                );
+                let predicted = m
+                    .probabilities
+                    .as_deref()
+                    .map(|values| {
+                        values
+                            .iter()
+                            .map(|value| u8::from(*value >= 0.5))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| {
+                        m.data.iter().map(|value| u8::from(*value >= 128)).collect()
+                    });
+                let (mut intersection, mut predicted_count, mut reference_count) =
+                    (0_u64, 0_u64, 0_u64);
+                for (p, r) in predicted.iter().zip(reference.as_raw()) {
+                    let p = *p != 0;
+                    let r = *r >= 128;
+                    predicted_count += u64::from(p);
+                    reference_count += u64::from(r);
+                    intersection += u64::from(p && r);
+                }
+                let union = predicted_count + reference_count - intersection;
+                let iou = if union == 0 {
+                    1.0
+                } else {
+                    intersection as f64 / union as f64
+                };
+                let denominator = predicted_count + reference_count;
+                let dice = if denominator == 0 {
+                    1.0
+                } else {
+                    2.0 * intersection as f64 / denominator as f64
+                };
+                eprintln!("frame={i} model={name} iou={iou:.6} dice={dice:.6}");
+                use std::io::Write as _;
+                let mut metrics = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("replay-metrics.csv"))
+                    .unwrap();
+                writeln!(metrics, "{i},{name},{iou:.6},{dice:.6}").unwrap();
+            }
             if *name == "gpu" {
                 accelerated = Some(m.data.clone())
             }

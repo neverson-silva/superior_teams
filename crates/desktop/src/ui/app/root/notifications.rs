@@ -35,6 +35,9 @@ pub(super) struct AppNotifications {
     native_test_ids: HashSet<String>,
     custom_fallback_notices: HashMap<String, Notice>,
     queue: NotificationQueue,
+    gnome: bool,
+    #[cfg(target_os = "linux")]
+    gnome_draft: Option<String>,
     pending_tests: HashMap<String, bool>,
     test_notice_ids: HashSet<String>,
     timeout_controls: HashMap<String, tokio::sync::watch::Sender<bool>>,
@@ -76,6 +79,9 @@ impl AppNotifications {
             native_test_ids: HashSet::new(),
             custom_fallback_notices: HashMap::new(),
             queue: NotificationQueue::default(),
+            gnome: crate::ui::windowing::notification_policy::uses_gnome_banner_queue(),
+            #[cfg(target_os = "linux")]
+            gnome_draft: None,
             pending_tests: HashMap::new(),
             test_notice_ids: HashSet::new(),
             timeout_controls: HashMap::new(),
@@ -101,6 +107,90 @@ impl AppNotifications {
 }
 
 impl AppRoot {
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_linux_incoming_call_test(
+        &mut self,
+        data: crate::domain::incoming_call::IncomingCallSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let id = data.call_id;
+        let notice = Notice {
+            id: id.clone(),
+            title: data.subject,
+            body: tr(
+                self.locale,
+                "incoming.directContext",
+                "Está ligando para você",
+            )
+            .to_string(),
+            sender_name: Some(data.caller_name),
+            sender_id: None,
+            preview_enabled: true,
+            is_message: false,
+            sound: false,
+            call: true,
+            actions: vec![
+                (
+                    "video",
+                    tr(self.locale, "incoming.acceptVideo", "Aceitar com vídeo").to_string(),
+                ),
+                (
+                    "accept",
+                    tr(self.locale, "incoming.acceptAudio", "Aceitar com áudio").to_string(),
+                ),
+                (
+                    "decline",
+                    tr(self.locale, "incoming.decline", "Recusar chamada").to_string(),
+                ),
+            ],
+        };
+        self.notifications.pending_tests.insert(id.clone(), false);
+        self.enqueue_gnome_notice(notice, Target::IncomingCallTest(id));
+        self.drain_desktop_notifications(cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_linux_meeting_notice(
+        &mut self,
+        data: MeetingToastData,
+        cx: &mut Context<Self>,
+    ) {
+        let id = data.notification_id.clone();
+        let body = meeting_notification_toast::meeting_toast_subtitle(&data, self.locale);
+        let notice = Notice {
+            id: id.clone(),
+            title: data.title,
+            body,
+            sender_name: None,
+            sender_id: None,
+            preview_enabled: true,
+            is_message: false,
+            sound: false,
+            call: true,
+            actions: vec![
+                (
+                    "join",
+                    tr(self.locale, "meeting.joinShort", "Entrar").to_string(),
+                ),
+                (
+                    "message",
+                    tr(self.locale, "meeting.messageShort", "Mensagem").to_string(),
+                ),
+            ],
+        };
+        if data.is_test {
+            self.notifications.pending_tests.insert(id.clone(), false);
+        }
+        self.enqueue_gnome_notice(notice, Target::Meeting(id));
+        self.drain_desktop_notifications(cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_linux_notification(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.notifications.queue.remove(id);
+        self.close_desktop_notice(id, cx);
+    }
+
     pub(super) fn send_test_notification(&mut self, _cx: &mut Context<Self>) {
         let _profile =
             crate::dev_profiling::profile_scope("ui.app.root.notifications.send_test_notification");
@@ -272,13 +362,19 @@ impl AppRoot {
         if custom_window {
             self.notifications.test_notice_ids.insert(id.clone());
         }
-        self.present_desktop_notice(notice, cx);
+        #[cfg(target_os = "linux")]
+        if self.notifications.gnome {
+            self.enqueue_gnome_notice(notice, Target::Test);
+            self.drain_desktop_notifications(cx);
+            return;
+        }
+        self.present_desktop_notice(notice, Duration::ZERO, cx);
         if custom_window {
             self.schedule_desktop_notice_timeout(id, Duration::from_secs(7), cx);
         }
     }
 
-    fn set_notification_test_feedback(
+    pub(super) fn set_notification_test_feedback(
         &mut self,
         key: &'static str,
         fallback: &'static str,
@@ -330,6 +426,14 @@ impl AppRoot {
         let updates = std::mem::take(&mut backend.notification_updates);
         let next_generation = authenticated.then_some(generation);
         if self.notifications.generation != next_generation {
+            self.close_incoming_call_tests(cx);
+            if self
+                .active_meeting_toast
+                .as_ref()
+                .is_some_and(|notice| notice.is_test)
+            {
+                self.close_meeting_toast(cx);
+            }
             for id in self.notifications.queue.reset() {
                 self.close_desktop_notice(&id, cx);
             }
@@ -364,8 +468,17 @@ impl AppRoot {
             "starting" | "joining" | "connecting" | "connected" | "reconnecting" | "inLobby"
         ) || self.active_other_device_call.is_some();
         let quiet = dnd || (self.notifications.preferences.mute_during_calls && calling);
-        if quiet && !self.notifications.quiet {
-            self.hide_desktop_messages(cx);
+        if quiet != self.notifications.quiet {
+            #[cfg(target_os = "linux")]
+            if self.notifications.gnome {
+                self.notifications.desktop.set_gnome_quiet(quiet);
+                if quiet {
+                    self.notifications.queue.clear_pending_messages();
+                }
+            }
+            if quiet && !self.notifications.gnome {
+                self.hide_desktop_messages(cx);
+            }
         }
         self.notifications.quiet = quiet;
 
@@ -429,25 +542,29 @@ impl AppRoot {
             .into_iter()
             .map(|(action, key, fallback)| (action, tr(self.locale, key, fallback).to_string()))
             .collect();
-            self.notifications.queue.push(
-                Notice {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    title,
-                    body,
-                    sender_name: Some(event.sender_name),
-                    sender_id: event.sender_id,
-                    preview_enabled: self.notifications.preferences.preview,
-                    is_message: true,
-                    sound: self.notifications.preferences.sound,
-                    call: false,
-                    actions,
-                },
-                Target::Message {
-                    chat_id: event.chat_id,
-                    message_id: event.message_id,
-                    title: event.title,
-                },
-            );
+            let notice = Notice {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                title,
+                body,
+                sender_name: Some(event.sender_name),
+                sender_id: event.sender_id,
+                preview_enabled: self.notifications.preferences.preview,
+                is_message: true,
+                sound: self.notifications.preferences.sound,
+                call: false,
+                actions,
+            };
+            let target = Target::Message {
+                chat_id: event.chat_id,
+                message_id: event.message_id,
+                title: event.title,
+            };
+            #[cfg(target_os = "linux")]
+            if self.notifications.gnome {
+                self.enqueue_gnome_notice(notice, target);
+                continue;
+            }
+            self.notifications.queue.push(notice, target, false);
         }
         self.drain_desktop_notifications(cx);
     }
@@ -475,58 +592,70 @@ impl AppRoot {
         }
         let Some(data) = incoming else { return };
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut actions = vec![(
-            "accept",
-            tr(self.locale, "notification.accept", "Atender").to_string(),
-        )];
+        let mut actions = Vec::new();
         if data.has_video_offer {
             actions.push((
                 "video",
-                tr(self.locale, "notification.video", "Atender com vídeo").to_string(),
+                tr(self.locale, "incoming.acceptVideo", "Aceitar com vídeo").to_string(),
             ));
         }
         actions.push((
-            "decline",
-            tr(self.locale, "notification.decline", "Recusar").to_string(),
+            "accept",
+            tr(self.locale, "incoming.acceptAudio", "Aceitar com áudio").to_string(),
         ));
-        let evicted = self
-            .notifications
-            .queue
-            .remember(id.clone(), Target::Call(data.call_id.clone()));
-        if let Some(evicted) = evicted {
+        actions.push((
+            "decline",
+            tr(self.locale, "incoming.decline", "Recusar chamada").to_string(),
+        ));
+        self.notifications.call = Some((data.call_id.clone(), id.clone()));
+        let target = Target::Call(data.call_id.clone());
+        let (context_key, context_fallback) = match data.kind {
+            crate::domain::incoming_call::IncomingCallKind::Direct => {
+                ("incoming.directContext", "Está ligando para você")
+            }
+            crate::domain::incoming_call::IncomingCallKind::GroupInvitation => (
+                "incoming.groupContext",
+                "Convidou você para uma chamada em andamento",
+            ),
+            crate::domain::incoming_call::IncomingCallKind::MeetingInvitation => (
+                "incoming.meetingContext",
+                "Convidou você para uma reunião em andamento",
+            ),
+        };
+        let notice = Notice {
+            id,
+            title: if !self.notifications.preferences.preview {
+                tr(self.locale, "incoming.title", "Chamada recebida").to_string()
+            } else {
+                data.subject.clone()
+            },
+            body: tr(self.locale, context_key, context_fallback).to_string(),
+            sender_name: Some(data.caller_name.clone()),
+            sender_id: (!data.caller_id.is_empty()).then(|| data.caller_id.clone()),
+            preview_enabled: self.notifications.preferences.preview,
+            is_message: false,
+            sound: self.notifications.preferences.sound,
+            call: true,
+            actions,
+        };
+        #[cfg(target_os = "linux")]
+        if self.notifications.gnome {
+            self.enqueue_gnome_notice(notice, target);
+            self.drain_desktop_notifications(cx);
+            return;
+        }
+        if let Some(evicted) = self.notifications.queue.remember(notice.id.clone(), target) {
             self.close_desktop_notice(&evicted, cx);
         }
-        self.notifications.call = Some((data.call_id.clone(), id.clone()));
-        self.present_desktop_notice(
-            Notice {
-                id,
-                title: if !self.notifications.preferences.preview {
-                    tr(self.locale, "incoming.title", "Chamada recebida").to_string()
-                } else if data.subject.is_empty() {
-                    data.caller_name.clone()
-                } else {
-                    data.subject.clone()
-                },
-                body: tr(
-                    self.locale,
-                    if data.has_video_offer {
-                        "notification.videoCall"
-                    } else {
-                        "notification.voiceCall"
-                    },
-                    "Chamada recebida",
-                )
-                .to_string(),
-                sender_name: Some(data.caller_name.clone()),
-                sender_id: None,
-                preview_enabled: self.notifications.preferences.preview,
-                is_message: false,
-                sound: self.notifications.preferences.sound,
-                call: true,
-                actions,
-            },
-            cx,
-        );
+        self.present_desktop_notice(notice, Duration::ZERO, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn enqueue_gnome_notice(&mut self, notice: Notice, target: Target) {
+        if let Some(id) = self.notifications.queue.push(notice, target, true) {
+            self.notifications.pending_tests.remove(&id);
+            self.notifications.test_notice_ids.remove(&id);
+        }
     }
 
     fn drain_desktop_notifications(&mut self, cx: &mut Context<Self>) {
@@ -536,11 +665,28 @@ impl AppRoot {
         if self.notifications.quiet {
             return;
         }
-        while let Some((mut notice, evicted)) = self.notifications.queue.next() {
+        #[cfg(target_os = "linux")]
+        if self.notifications.queue.gnome_slot().is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.notifications.gnome {
+            for id in self
+                .notifications
+                .queue
+                .expire_gnome_banners(Instant::now())
+            {
+                self.notifications.pending_tests.remove(&id);
+                self.notifications.test_notice_ids.remove(&id);
+            }
+        }
+        while let Some((mut notice, evicted, age)) =
+            self.notifications.queue.next(self.notifications.gnome)
+        {
             if let Some(id) = evicted {
                 self.close_desktop_notice(&id, cx);
             }
-            if notice.sound {
+            if notice.sound && !self.notifications.gnome {
                 let now = Instant::now();
                 notice.sound = self
                     .notifications
@@ -560,14 +706,29 @@ impl AppRoot {
             }
             let id = notice.id.clone();
             let call = notice.call;
-            self.present_desktop_notice(notice, cx);
+            self.present_desktop_notice(notice, age, cx);
+            #[cfg(target_os = "linux")]
+            if self.notifications.gnome {
+                if self.notifications.queue.gnome_slot().is_some() {
+                    return;
+                }
+                continue;
+            }
             if !call {
                 self.schedule_desktop_notice_timeout(id, Duration::from_secs(7), cx);
             }
         }
     }
 
-    fn present_desktop_notice(&mut self, mut notice: Notice, _cx: &mut Context<Self>) {
+    fn present_desktop_notice(
+        &mut self,
+        mut notice: Notice,
+        _age: Duration,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.notifications.gnome {
+            notice.preview_enabled &= self.notifications.preferences.preview;
+        }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if notice.is_message && !notice.preview_enabled {
             // The notification engine removes message content before deciding
@@ -578,6 +739,43 @@ impl AppRoot {
                 "Enviou uma mensagem",
             );
             notice.sanitize_hidden_message_preview(&fallback_body);
+        }
+        #[cfg(target_os = "linux")]
+        if self.notifications.gnome {
+            let id = notice.id.clone();
+            let avatar = self.xwayland_avatar_data(&notice, _cx);
+            let budget =
+                crate::application::notifications::GNOME_BANNER_MAX_AGE.saturating_sub(_age);
+            if self
+                .notifications
+                .desktop
+                .show_xwayland_custom(
+                    &notice,
+                    crate::ui::windowing::notification_policy::NotificationPosition::TopCenter,
+                    self.theme,
+                    avatar,
+                    self.notifications.test_notice_ids.contains(&id),
+                    tr(
+                        self.locale,
+                        "notification.quickReplyPlaceholder",
+                        "Envie uma resposta rápida",
+                    )
+                    .as_ref(),
+                    tr(self.locale, "incoming.title", "Chamada recebida").as_ref(),
+                    tr(self.locale, "incoming.dismiss", "Dispensar notificação").as_ref(),
+                    Some(budget),
+                )
+                .is_ok()
+            {
+                self.notifications
+                    .custom_fallback_notices
+                    .insert(id, notice);
+            } else {
+                self.notifications.queue.finish_gnome(&id);
+                self.show_native_notification_fallback(&id, notice);
+                self.schedule_desktop_notice_timeout(id, Duration::from_secs(7), _cx);
+            }
+            return;
         }
         #[cfg(target_os = "macos")]
         {
@@ -594,27 +792,36 @@ impl AppRoot {
             let resolution = crate::ui::windowing::notification_policy::resolve_system_position(
                 _cx.compositor_name(),
             );
+            let position = resolution.position.custom_surface_fallback();
             #[cfg(debug_assertions)]
             tracing::info!(
                 target: "superior_teams::notification",
                 event = "backend_resolved",
-                position = ?resolution.position,
+                position = ?position,
                 source = ?resolution.source,
                 compositor = _cx.compositor_name(),
-                backend = if resolution.position.is_system_managed() { "native" } else { "custom" },
+                backend = "gpui_custom",
             );
-            if resolution.position.is_system_managed() {
-                #[cfg(target_os = "linux")]
-                if self.notifications.pending_tests.contains_key(&notice.id) {
-                    self.notifications.native_test_ids.insert(notice.id.clone());
-                }
-                self.notifications.desktop.show(notice);
-                return;
-            }
             self.notifications
                 .custom_fallback_notices
                 .insert(notice.id.clone(), notice.clone());
             self.open_custom_desktop_notice(notice, _cx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn xwayland_avatar_data(&self, notice: &Notice, cx: &gpui::App) -> Option<String> {
+        let sender = notice.sender_id.as_deref()?;
+        match self.notifications.queue.target(&notice.id)? {
+            Target::Message { chat_id, .. } => self
+                .chat
+                .read(cx)
+                .notification_sender_photo_data(chat_id, sender),
+            Target::Call(_) if notice.preview_enabled => self
+                .chat_profile_cache
+                .photo(sender)
+                .map(|source| source.to_string()),
+            _ => None,
         }
     }
 
@@ -711,7 +918,9 @@ impl AppRoot {
         use gpui::{WindowBounds, WindowOptions};
 
         let (width, height) = crate::ui::notifications::notification_window_size(&notice);
-        let position = resolve_system_position(cx.compositor_name()).position;
+        let position = resolve_system_position(cx.compositor_name())
+            .position
+            .custom_surface_fallback();
         let display = cx
             .displays()
             .into_iter()
@@ -850,11 +1059,16 @@ impl AppRoot {
                         .notification_sender_photo_source(chat_id, sender)
                 }),
                 Target::Call(_) => None,
+                #[cfg(target_os = "linux")]
+                Target::IncomingCallTest(_) | Target::Meeting(_) => None,
+                #[cfg(target_os = "linux")]
+                Target::Test => None,
             });
         #[cfg(all(target_os = "macos", feature = "dev-profiling"))]
         let avatar = None;
         let locale = self.locale;
         let theme = self.theme;
+        let test_notice = self.notifications.test_notice_ids.contains(&notice.id);
         let sender = self.notifications.events.clone();
         let finish_sender = sender.clone();
         let finish_id = notice.id.clone();
@@ -871,7 +1085,16 @@ impl AppRoot {
             let avatar = avatar.clone();
             let sender = sender.clone();
             app.new(|cx| {
-                DesktopNotificationView::new(notice, locale, theme, position, avatar, sender, cx)
+                DesktopNotificationView::new(
+                    notice,
+                    locale,
+                    theme,
+                    position,
+                    avatar,
+                    sender,
+                    test_notice,
+                    cx,
+                )
             })
         };
         self.open_tracked_window_with_fallback(
@@ -893,6 +1116,32 @@ impl AppRoot {
     }
 
     fn handle_desktop_notification(&mut self, event: DesktopEvent, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if let DesktopEvent::GnomeDraftChanged { id, in_progress } = event {
+            if self.notifications.queue.gnome_slot() == Some(id.as_str()) {
+                self.notifications.gnome_draft = in_progress.then_some(id);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let DesktopEvent::GnomeFinished(id) = event {
+            if self.notifications.queue.finish_gnome(&id) {
+                self.notifications.gnome_draft = None;
+                self.notifications.queue.remove(&id);
+                self.notifications.custom_fallback_notices.remove(&id);
+                self.notifications.test_notice_ids.remove(&id);
+                if self.notifications.pending_tests.remove(&id).is_some() {
+                    self.set_notification_test_feedback(
+                        "notification.testFailed",
+                        "Não foi possível exibir a notificação de teste.",
+                        false,
+                        cx,
+                    );
+                }
+                self.drain_desktop_notifications(cx);
+            }
+            return;
+        }
         let _profile = crate::dev_profiling::profile_scope(
             "ui.app.root.notifications.handle_desktop_notification",
         );
@@ -913,12 +1162,14 @@ impl AppRoot {
                         crate::ui::windowing::notification_policy::resolve_system_position(
                             cx.compositor_name(),
                         )
-                        .position;
+                        .position
+                        .custom_surface_fallback();
                     let reply_placeholder = tr(
                         self.locale,
                         "notification.quickReplyPlaceholder",
                         "Envie uma resposta rápida",
                     );
+                    let avatar = self.xwayland_avatar_data(&notice, cx);
                     if self
                         .notifications
                         .desktop
@@ -926,14 +1177,19 @@ impl AppRoot {
                             &notice,
                             position,
                             self.theme,
+                            avatar,
+                            self.notifications.test_notice_ids.contains(id),
                             reply_placeholder.as_ref(),
+                            tr(self.locale, "incoming.title", "Chamada recebida").as_ref(),
+                            tr(self.locale, "incoming.dismiss", "Dispensar notificação").as_ref(),
+                            None,
                         )
                         .is_ok()
                     {
                         tracing::info!(
                             target: "superior_teams::notification",
                             event = "backend_resolved",
-                            backend = "gtk4_xwayland",
+                            backend = "gtk3_xwayland_rust",
                             position = ?position,
                             source = "desktop_policy",
                         );
@@ -949,18 +1205,32 @@ impl AppRoot {
             return;
         }
         if let DesktopEvent::CustomUnavailable(id) = &event {
+            #[cfg(target_os = "linux")]
+            let gnome_failed = self.notifications.queue.finish_gnome(id);
+            #[cfg(target_os = "linux")]
+            if gnome_failed {
+                self.notifications.gnome_draft = None;
+            }
             #[cfg(debug_assertions)]
             tracing::warn!(
                 target: "superior_teams::notification",
                 event = "custom_backend_unavailable",
-                backend = "gtk4_xwayland",
+                backend = "gtk3_xwayland_rust",
                 fallback = "fastframe_native",
             );
             if let Some(notice) = self.notifications.custom_fallback_notices.remove(id) {
                 self.show_native_notification_fallback(id, notice);
+                #[cfg(target_os = "linux")]
+                if gnome_failed {
+                    self.schedule_desktop_notice_timeout(id.clone(), Duration::from_secs(7), cx);
+                }
             } else {
                 self.close_desktop_notice(id, cx);
                 self.notifications.pending_tests.remove(id);
+            }
+            #[cfg(target_os = "linux")]
+            if gnome_failed {
+                self.drain_desktop_notifications(cx);
             }
             return;
         }
@@ -982,6 +1252,36 @@ impl AppRoot {
                 return;
             }
             DesktopEvent::Shown(id) => {
+                #[cfg(target_os = "linux")]
+                match self.notifications.queue.target(id).cloned() {
+                    Some(Target::IncomingCallTest(id)) => self.incoming_call_test_shown(id, cx),
+                    Some(Target::Meeting(id))
+                        if self.active_meeting_toast.as_ref().is_some_and(|notice| {
+                            notice.is_test && notice.notification_id == id
+                        }) =>
+                    {
+                        self.meeting_notification_test_opened(id, true, cx)
+                    }
+                    _ => {}
+                }
+                #[cfg(target_os = "linux")]
+                if self.notifications.queue.gnome_slot() == Some(id.as_str())
+                    && self
+                        .notifications
+                        .custom_fallback_notices
+                        .get(id)
+                        .is_some_and(|notice| notice.sound && !notice.call)
+                    && self
+                        .notifications
+                        .last_sound
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(3))
+                {
+                    self.notifications.last_sound = Some(Instant::now());
+                    crate::infrastructure::local::sound_cues::play(
+                        crate::infrastructure::local::sound_cues::SoundCue::MessageReceived,
+                        self.device_settings.speaker_id.clone(),
+                    );
+                }
                 if let Some(settings_needed) = self.notifications.pending_tests.remove(id) {
                     #[cfg(target_os = "linux")]
                     {
@@ -1087,8 +1387,33 @@ impl AppRoot {
                     return;
                 }
             }
+            #[cfg(target_os = "linux")]
+            DesktopEvent::GnomeFinished(_) | DesktopEvent::GnomeDraftChanged { .. } => {
+                unreachable!("handled above")
+            }
             DesktopEvent::CustomFailed(_) | DesktopEvent::CustomUnavailable(_) => {
                 unreachable!("handled above")
+            }
+        }
+        // Local simulations remain actionable without a signed-in session.
+        #[cfg(target_os = "linux")]
+        if let DesktopEvent::Action { id, .. } | DesktopEvent::Closed(id) = &event {
+            match self.notifications.queue.target(id).cloned() {
+                Some(Target::IncomingCallTest(call)) => {
+                    self.close_incoming_call_test(&call, cx);
+                    self.drain_desktop_notifications(cx);
+                    return;
+                }
+                Some(Target::Meeting(meeting))
+                    if self.active_meeting_toast.as_ref().is_some_and(|notice| {
+                        notice.is_test && notice.notification_id == meeting
+                    }) =>
+                {
+                    self.handle_meeting_toast_action(meeting, MeetingToastAction::Dismiss, cx);
+                    self.drain_desktop_notifications(cx);
+                    return;
+                }
+                _ => {}
             }
         }
         if self.backend.rust().auth_state != AUTHENTICATED
@@ -1109,6 +1434,13 @@ impl AppRoot {
                 }
             }
             DesktopEvent::Closed(id) => {
+                #[cfg(target_os = "linux")]
+                if matches!(
+                    self.notifications.queue.target(&id),
+                    Some(Target::Meeting(_))
+                ) {
+                    self.close_meeting_toast(cx);
+                }
                 self.notifications.queue.remove(&id);
                 self.close_desktop_notice(&id, cx);
                 self.drain_desktop_notifications(cx);
@@ -1200,6 +1532,20 @@ impl AppRoot {
                         }
                         _ => {}
                     },
+                    #[cfg(target_os = "linux")]
+                    Target::Test => {}
+                    #[cfg(target_os = "linux")]
+                    Target::IncomingCallTest(call) => self.close_incoming_call_test(&call, cx),
+                    #[cfg(target_os = "linux")]
+                    Target::Meeting(meeting) => self.handle_meeting_toast_action(
+                        meeting,
+                        match action.as_str() {
+                            "join" => MeetingToastAction::Join,
+                            "message" => MeetingToastAction::Message,
+                            _ => MeetingToastAction::Dismiss,
+                        },
+                        cx,
+                    ),
                     Target::Call(call) => {
                         if let Some(data) = self
                             .active_incoming_call
@@ -1240,6 +1586,10 @@ impl AppRoot {
             }
             DesktopEvent::TimeoutPaused { .. } => {
                 unreachable!("timeout pause events returned above")
+            }
+            #[cfg(target_os = "linux")]
+            DesktopEvent::GnomeFinished(_) | DesktopEvent::GnomeDraftChanged { .. } => {
+                unreachable!("handled above")
             }
             DesktopEvent::CustomFailed(_) | DesktopEvent::CustomUnavailable(_) => {
                 unreachable!("handled above")
@@ -1295,6 +1645,10 @@ impl AppRoot {
                         )
                         .to_string()
                     });
+                #[cfg(target_os = "linux")]
+                self.notifications
+                    .desktop
+                    .reply_failed(&notification_id, issue.clone());
                 if let Some(window) = self.desktop_notification_windows.get(&notification_id) {
                     let _ = window.update(cx, |view, _, cx| view.set_reply_error(issue, cx));
                 }
@@ -1306,8 +1660,10 @@ impl AppRoot {
             {
                 self.close_desktop_notice(&notification_id, cx);
                 self.notifications.queue.remove(&notification_id);
-                Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
-                self.clear_chat_notifications(&chat_id, cx);
+                if !self.notifications.gnome {
+                    Pin::new(&mut self.backend).mark_chat_read_from_list(chat_id.clone());
+                    self.clear_chat_notifications(&chat_id, cx);
+                }
                 self.drain_desktop_notifications(cx);
             } else {
                 self.close_desktop_notice(&notification_id, cx);
@@ -1342,6 +1698,7 @@ impl AppRoot {
             .collect::<Vec<_>>();
         for id in test_ids {
             self.notifications.pending_tests.remove(&id);
+            self.notifications.queue.remove(&id);
             self.close_desktop_notice(&id, cx);
         }
         if let Some((_, id)) = self.notifications.call.take() {
@@ -1355,7 +1712,11 @@ impl AppRoot {
             "ui.app.root.notifications.clear_chat_notifications",
         );
         let before = self.notifications.queue.badge();
-        for id in self.notifications.queue.read_chat(chat) {
+        #[cfg(target_os = "linux")]
+        let protected = self.notifications.gnome_draft.as_deref();
+        #[cfg(not(target_os = "linux"))]
+        let protected = None;
+        for id in self.notifications.queue.read_chat(chat, protected) {
             self.close_desktop_notice(&id, cx);
         }
         if self.notifications.queue.badge() != before {

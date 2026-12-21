@@ -1,13 +1,13 @@
-//! Studio-grade 3-pass `wgpu` GPU compute-shader video compositor.
+//! `wgpu` GPU compute-shader video compositor.
 //!
 //! Pipeline executed directly on Metal (macOS), DirectX 12 (Windows), or
 //! Vulkan (Linux):
 //! 1. **Pass 1 (`refine_mask`)**: Bilinear upsampling + Joint Bilateral
 //!    RGB-guided edge refinement so the person mask snaps crisply to hair
 //!    strands, glasses, and clothing contours.
-//! 2. **Pass 2A & 2B (`blur_h` + `blur_v`)**: Two-pass separable
-//!    Gaussian convolution with foreground exclusion and separate support weights.
-//! 3. **Pass 3 (`composite`)**: Studio foreground/background compositing with
+//! 2. **Pass 2 (`blur_h` + `blur_v`)**: One separable Gaussian convolution
+//!    with foreground exclusion and separate support weights.
+//! 3. **Pass 3 (`composite`)**: Foreground/background compositing with
 //!    edge color-spill decontamination, persistent GPU virtual background image
 //!    storage (aspect-fill / cover cropped), soft-focus skin smoothing, color
 //!    adjustments (brightness/contrast/saturation/gamma), and horizontal mirror.
@@ -50,9 +50,6 @@ struct StudioUniforms {
     mode: u32,
     blur_radius: u32,
     blur_sigma: f32,
-    wide_blur_radius: u32,
-    wide_blur_sigma: f32,
-    wide_blur_stride: u32,
     has_mask: u32,
     solid_r: f32,
     solid_g: f32,
@@ -80,9 +77,6 @@ struct Uniforms {
     mode: u32,
     blur_radius: u32,
     blur_sigma: f32,
-    wide_blur_radius: u32,
-    wide_blur_sigma: f32,
-    wide_blur_stride: u32,
     has_mask: u32,
     solid_r: f32,
     solid_g: f32,
@@ -105,7 +99,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> src_pixels: array<u32>;
-@group(0) @binding(2) var<storage, read> raw_mask_packed: array<u32>;
+@group(0) @binding(2) var<storage, read> raw_mask_probabilities: array<f32>;
 @group(0) @binding(3) var<storage, read_write> refined_mask: array<f32>;
 @group(0) @binding(4) var<storage, read_write> blur_tmp: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> blur_out: array<vec4<f32>>;
@@ -147,9 +141,7 @@ fn load_raw_mask_texel(mx: u32, my: u32) -> f32 {
     let cx = min(mx, u.mask_width - 1u);
     let cy = min(my, u.mask_height - 1u);
     let idx = cy * u.mask_width + cx;
-    let word = raw_mask_packed[idx >> 2u];
-    let shift = (idx & 3u) * 8u;
-    return f32((word >> shift) & 0xFFu) / 255.0;
+    return clamp(raw_mask_probabilities[idx], 0.0, 1.0);
 }
 
 fn sample_mask_bilinear(x: u32, y: u32) -> f32 {
@@ -190,16 +182,31 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let center_m = sample_mask_bilinear(gid.x, gid.y);
+    if center_m >= 0.995 {
+        refined_mask[idx] = center_m;
+        return;
+    }
+    if center_m <= 0.005 {
+        var nearby_foreground = 0.0;
+        for (var support_y = -1; support_y <= 1; support_y = support_y + 1) {
+            let support_pixel_y = u32(clamp(i32(gid.y) + support_y, 0, i32(u.height) - 1));
+            for (var support_x = -1; support_x <= 1; support_x = support_x + 1) {
+                let support_pixel_x = u32(clamp(i32(gid.x) + support_x, 0, i32(u.width) - 1));
+                nearby_foreground = max(
+                    nearby_foreground,
+                    sample_mask_bilinear(support_pixel_x, support_pixel_y),
+                );
+            }
+        }
+        if nearby_foreground <= 0.10 {
+            refined_mask[idx] = center_m;
+            return;
+        }
+    }
     if (u.disable_joint_bilateral != 0u) {
         refined_mask[idx] = center_m;
         return;
     }
-    // Fast path for deep interior foreground or deep exterior background.
-    if (center_m <= 0.05 || center_m >= 0.95) {
-        refined_mask[idx] = select(0.0, 1.0, center_m >= 0.5);
-        return;
-    }
-
     let center_rgb = unpack_src(src_pixels[idx]).rgb;
     let step = i32(clamp(u.width / max(u.mask_width, 1u), 1u, 2u));
     let inv_2_sigma_c = 1.0 / (2.0 * 0.085 * 0.085);
@@ -208,9 +215,9 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var acc = 0.0;
     var wsum = 0.0;
-    for (var dy = -3; dy <= 3; dy = dy + 1) {
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
         let ny = u32(clamp(i32(gid.y) + dy * step, 0, i32(u.height) - 1));
-        for (var dx = -3; dx <= 3; dx = dx + 1) {
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
             let nx = u32(clamp(i32(gid.x) + dx * step, 0, i32(u.width) - 1));
             let nrgb = unpack_src(src_pixels[ny * u.width + nx]).rgb;
             let nm = sample_mask_bilinear(nx, ny);
@@ -225,20 +232,28 @@ fn refine_mask(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let guided = acc / max(wsum, 1e-5);
-    // Match CPU confidence bounds after joint bilateral filtering.
+    // Preserve high-confidence interiors while allowing edge-aware local
+    // evidence to recover low-confidence shoulder pixels. A background cap
+    // tied to the center probability would permanently erase those pixels.
     let foreground = smoothstep(0.85, 0.95, center_m);
-    let background_ceiling = smoothstep(0.05, 0.25, center_m);
-    refined_mask[idx] = clamp(smoothstep(0.26, 0.74, guided), foreground, background_ceiling);
+    let preserve_uncertain_foreground = u.mode == 1u && u.disable_joint_bilateral == 0u;
+    // Bias uncertain person probabilities toward keeping camera detail during blur.
+    let alpha = select(
+        smoothstep(0.26, 0.74, guided),
+        smoothstep(0.10, 0.50, guided),
+        preserve_uncertain_foreground,
+    );
+    refined_mask[idx] = max(alpha, foreground);
 }
 
-// Pass 2A: Horizontal foreground-aware (halo-free) Gaussian bokeh blur.
+// Pass 2A: Horizontal foreground-aware Gaussian blur.
 @compute @workgroup_size(8, 8, 1)
 fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) {
         return;
     }
     let idx = gid.y * u.width + gid.x;
-    let r = i32(min(u.blur_radius, 32u));
+    let r = i32(min(u.blur_radius, 64u));
     let inv_2_sigma2 = 1.0 / max(2.0 * u.blur_sigma * u.blur_sigma, 0.5);
 
     var rgb_acc = vec3<f32>(0.0);
@@ -259,14 +274,14 @@ fn blur_h(@builtin(global_invocation_id) gid: vec3<u32>) {
     blur_tmp[idx] = vec4<f32>(rgb_acc, w_acc);
 }
 
-// Pass 2B: Vertical foreground-aware Gaussian bokeh blur + normalization.
+// Pass 2B: Vertical foreground-aware Gaussian blur + normalization.
 @compute @workgroup_size(8, 8, 1)
 fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= u.width || gid.y >= u.height) {
         return;
     }
     let idx = gid.y * u.width + gid.x;
-    let r = i32(min(u.blur_radius, 32u));
+    let r = i32(min(u.blur_radius, 64u));
     let inv_2_sigma2 = 1.0 / max(2.0 * u.blur_sigma * u.blur_sigma, 0.5);
 
     var rgb_acc = vec3<f32>(0.0);
@@ -276,62 +291,6 @@ fn blur_v(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ny = u32(clamp(i32(gid.y) + dy, 0, i32(u.height) - 1));
         let sample = blur_tmp[ny * u.width + gid.x];
         let g_w = exp(-f32(dy * dy) * inv_2_sigma2);
-        rgb_acc = rgb_acc + sample.rgb * g_w;
-        w_acc = w_acc + sample.w * g_w;
-    }
-    blur_out[idx] = vec4<f32>(select(unpack_src(src_pixels[idx]).rgb, rgb_acc / max(w_acc, 1e-5), w_acc > 1e-5), 1.0);
-}
-
-// Pass 2C: Wide strided horizontal foreground-aware Gaussian bokeh on `blur_out`.
-// Also excludes foreground mask pixels so dark hair/skin inside `blur_out`
-// never smears outward onto bright background walls or between fingers.
-@compute @workgroup_size(8, 8, 1)
-fn blur_wide_h(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= u.width || gid.y >= u.height) {
-        return;
-    }
-    let idx = gid.y * u.width + gid.x;
-    let r = i32(min(u.wide_blur_radius, 28u));
-    let stride = i32(max(u.wide_blur_stride, 1u));
-    let inv_2_sigma2 = 1.0 / max(2.0 * u.wide_blur_sigma * u.wide_blur_sigma, 0.5);
-
-    var rgb_acc = vec3<f32>(0.0);
-    var w_acc = 0.0;
-
-    for (var k = -r; k <= r; k = k + 1) {
-        let nx = u32(clamp(i32(gid.x) + k * stride, 0, i32(u.width) - 1));
-        let nidx = gid.y * u.width + nx;
-        let m = refined_mask[nidx];
-        let bg_w = 1.0 - smoothstep(0.02, 0.25, m);
-        let sample = blur_out[nidx];
-        let d = f32(k);
-        let g_w = exp(-(d * d) * inv_2_sigma2);
-        let w = g_w * bg_w;
-        rgb_acc = rgb_acc + sample.rgb * w;
-        w_acc = w_acc + w;
-    }
-    blur_tmp[idx] = vec4<f32>(rgb_acc, w_acc);
-}
-
-// Pass 2D: Wide strided vertical foreground-aware Gaussian bokeh (`blur_tmp` -> `blur_out`).
-@compute @workgroup_size(8, 8, 1)
-fn blur_wide_v(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= u.width || gid.y >= u.height) {
-        return;
-    }
-    let idx = gid.y * u.width + gid.x;
-    let r = i32(min(u.wide_blur_radius, 28u));
-    let stride = i32(max(u.wide_blur_stride, 1u));
-    let inv_2_sigma2 = 1.0 / max(2.0 * u.wide_blur_sigma * u.wide_blur_sigma, 0.5);
-
-    var rgb_acc = vec3<f32>(0.0);
-    var w_acc = 0.0;
-
-    for (var k = -r; k <= r; k = k + 1) {
-        let ny = u32(clamp(i32(gid.y) + k * stride, 0, i32(u.height) - 1));
-        let sample = blur_tmp[ny * u.width + gid.x];
-        let d = f32(k);
-        let g_w = exp(-(d * d) * inv_2_sigma2);
         rgb_acc = rgb_acc + sample.rgb * g_w;
         w_acc = w_acc + sample.w * g_w;
     }
@@ -454,7 +413,7 @@ fn composite(@builtin(global_invocation_id) gid: vec3<u32>) {
     var out_a = fg_raw.a;
 
     if (u.mode == 1u) {
-        // Halo-free Gaussian bokeh blur.
+        // Foreground-aware Gaussian blur.
         let bg_rgb = select(
             blur_out[gid.y * u.width + sx].rgb,
             sample_blur_bilinear(src_fx, src_fy),
@@ -538,8 +497,6 @@ struct GpuState {
     refine_pipeline: wgpu::ComputePipeline,
     blur_h_pipeline: wgpu::ComputePipeline,
     blur_v_pipeline: wgpu::ComputePipeline,
-    blur_wide_h_pipeline: wgpu::ComputePipeline,
-    blur_wide_v_pipeline: wgpu::ComputePipeline,
     composite_pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     buffers: Option<GpuBuffers>,
@@ -556,6 +513,7 @@ pub struct WgpuVideoCompositor {
     gpu_dispatches: AtomicU64,
     cpu_fallbacks: AtomicU64,
     smooth_crop: Option<[f32; 3]>,
+    mask_upload: Vec<f32>,
 }
 
 impl WgpuVideoCompositor {
@@ -626,8 +584,6 @@ impl WgpuVideoCompositor {
                 let refine_pipeline = make_pipeline("studio-refine-mask", "refine_mask");
                 let blur_h_pipeline = make_pipeline("studio-blur-h", "blur_h");
                 let blur_v_pipeline = make_pipeline("studio-blur-v", "blur_v");
-                let blur_wide_h_pipeline = make_pipeline("studio-blur-wide-h", "blur_wide_h");
-                let blur_wide_v_pipeline = make_pipeline("studio-blur-wide-v", "blur_wide_v");
                 let composite_pipeline = make_pipeline("studio-composite", "composite");
 
                 let active_backend = match info.backend {
@@ -641,8 +597,6 @@ impl WgpuVideoCompositor {
                         refine_pipeline,
                         blur_h_pipeline,
                         blur_v_pipeline,
-                        blur_wide_h_pipeline,
-                        blur_wide_v_pipeline,
                         composite_pipeline,
                         bind_group_layout,
                         buffers: None,
@@ -656,6 +610,7 @@ impl WgpuVideoCompositor {
                     gpu_dispatches: AtomicU64::new(0),
                     cpu_fallbacks: AtomicU64::new(0),
                     smooth_crop: None,
+                    mask_upload: Vec::new(),
                 };
             }
         }
@@ -667,6 +622,7 @@ impl WgpuVideoCompositor {
             gpu_dispatches: AtomicU64::new(0),
             cpu_fallbacks: AtomicU64::new(0),
             smooth_crop: None,
+            mask_upload: Vec::new(),
         }
     }
 
@@ -818,7 +774,7 @@ impl WgpuVideoCompositor {
             ));
         }
         let required_mask_bytes = mask
-            .map(|m| ((m.width as usize) * (m.height as usize)).div_ceil(4) * 4)
+            .map(|m| (m.width as usize) * (m.height as usize) * std::mem::size_of::<f32>())
             .unwrap_or(4)
             .max(4);
 
@@ -826,7 +782,7 @@ impl WgpuVideoCompositor {
             b.width != w || b.height != h || b.mask_capacity_bytes < required_mask_bytes
         });
         if needs_alloc {
-            let mask_cap = required_mask_bytes.max(pixel_count.div_ceil(4) * 4).max(4);
+            let mask_cap = required_mask_bytes.max(pixel_count * 4).max(4);
             let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("studio-uniforms"),
                 size: std::mem::size_of::<StudioUniforms>() as u64,
@@ -1013,100 +969,50 @@ impl WgpuVideoCompositor {
             gpu.queue.write_buffer(&bufs.src_buf, 0, &packed);
         }
 
-        // Upload raw segmentation mask at native Vision resolution (GPU handles bilinear + joint bilateral!).
+        // Upload the original probabilities at native model resolution. Keep
+        // interpolation and edge guidance in f32 until the final 8-bit frame.
         let (has_mask, mask_w, mask_h) = if let Some(m) = mask {
-            let padded_len = m.data.len().div_ceil(4) * 4;
-            if m.data.len() == padded_len {
-                gpu.queue.write_buffer(&bufs.raw_mask_buf, 0, &m.data);
+            let probabilities = if let Some(probabilities) = m.probabilities.as_deref() {
+                probabilities
             } else {
-                let mut padded = vec![0u8; padded_len];
-                padded[..m.data.len()].copy_from_slice(&m.data);
-                gpu.queue.write_buffer(&bufs.raw_mask_buf, 0, &padded);
-            }
+                self.mask_upload.resize(m.data.len(), 0.0);
+                for (dst, src) in self.mask_upload.iter_mut().zip(&m.data) {
+                    *dst = f32::from(*src) / 255.0;
+                }
+                &self.mask_upload
+            };
+            gpu.queue
+                .write_buffer(&bufs.raw_mask_buf, 0, bytemuck::cast_slice(probabilities));
             (1u32, m.width, m.height)
         } else {
             (0u32, 0u32, 0u32)
         };
 
-        // Resolution-aware blur scaling so 720p/1080p webcams get rich,
-        // aggressive Teams-grade optical bokeh (~70-95px effective spread).
-        let res_scale = (w as f32 / 640.0).clamp(0.5, 2.5);
-        let (
-            mode,
-            blur_radius,
-            blur_sigma,
-            wide_blur_radius,
-            wide_blur_sigma,
-            wide_blur_stride,
-            solid_r,
-            solid_g,
-            solid_b,
-            run_blur_passes,
-            run_wide_blur,
-        ) = match &config.background {
-            BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off => {
-                let (r1, s1, r2, s2, stride, run_wide) = match intensity {
-                    BlurIntensity::Off => (0, 1.0, 0, 1.0, 1, false),
-                    BlurIntensity::Low => (
-                        (6.0 * res_scale).round().clamp(3.0, 10.0) as u32,
-                        (3.0 * res_scale).clamp(1.5, 5.0),
-                        0,
-                        1.0,
-                        1,
-                        false,
-                    ),
-                    BlurIntensity::Medium => (
-                        (8.0 * res_scale).round().clamp(4.0, 12.0) as u32,
-                        (4.0 * res_scale).clamp(2.0, 6.5),
-                        (8.0 * res_scale).round().clamp(4.0, 11.0) as u32,
-                        (4.5 * res_scale).clamp(2.0, 6.5),
-                        if w >= 960 { 2 } else { 1 },
-                        true,
-                    ),
-                    BlurIntensity::High => (
-                        (11.0 * res_scale).round().clamp(5.0, 16.0) as u32,
-                        (5.5 * res_scale).clamp(2.5, 8.5),
-                        (12.0 * res_scale).round().clamp(5.0, 15.0) as u32,
-                        (6.5 * res_scale).clamp(2.5, 8.5),
-                        if w >= 960 { 2 } else { 1 },
-                        true,
-                    ),
-                };
-                (1u32, r1, s1, r2, s2, stride, 0.0, 0.0, 0.0, true, run_wide)
-            }
-            BackgroundMode::SolidColor { r, g, b } => (
-                2u32,
-                5u32,
-                2.5f32,
-                0u32,
-                1.0f32,
-                1u32,
-                *r as f32 / 255.0,
-                *g as f32 / 255.0,
-                *b as f32 / 255.0,
-                has_mask != 0,
-                false,
-            ),
-            BackgroundMode::Remove => (
-                3u32, 0u32, 1.0, 0u32, 1.0, 1u32, 0.0, 0.0, 0.0, false, false,
-            ),
-            BackgroundMode::Image { .. } | BackgroundMode::ImageRgba { .. } => (
-                4u32,
-                5u32,
-                2.5f32,
-                0u32,
-                1.0f32,
-                1u32,
-                0.0,
-                0.0,
-                0.0,
-                has_mask != 0,
-                false,
-            ),
-            _ => (
-                0u32, 0u32, 1.0, 0u32, 1.0, 1u32, 0.0, 0.0, 0.0, false, false,
-            ),
-        };
+        // Use one conventional Gaussian with the same combined spread as the
+        // previous two-stage effect. This avoids the irregular look from the
+        // second, strided blur pass.
+        let (mode, blur_radius, blur_sigma, solid_r, solid_g, solid_b, run_blur_passes) =
+            match &config.background {
+                BackgroundMode::Blur(intensity) if *intensity != BlurIntensity::Off => {
+                    let sigma = intensity.sigma_px(w);
+                    let radius = (sigma * 1.75).ceil().clamp(1.0, 64.0) as u32;
+                    (1u32, radius, sigma, 0.0, 0.0, 0.0, true)
+                }
+                BackgroundMode::SolidColor { r, g, b } => (
+                    2u32,
+                    5u32,
+                    2.5f32,
+                    *r as f32 / 255.0,
+                    *g as f32 / 255.0,
+                    *b as f32 / 255.0,
+                    has_mask != 0,
+                ),
+                BackgroundMode::Remove => (3u32, 0u32, 1.0, 0.0, 0.0, 0.0, false),
+                BackgroundMode::Image { .. } | BackgroundMode::ImageRgba { .. } => {
+                    (4u32, 5u32, 2.5f32, 0.0, 0.0, 0.0, has_mask != 0)
+                }
+                _ => (0u32, 0u32, 1.0, 0.0, 0.0, 0.0, false),
+            };
 
         let [crop_x0, crop_y0, crop_scale] = if config.auto_framing {
             if let Some(m) = mask {
@@ -1134,9 +1040,6 @@ impl WgpuVideoCompositor {
             mode,
             blur_radius,
             blur_sigma,
-            wide_blur_radius,
-            wide_blur_sigma,
-            wide_blur_stride,
             has_mask,
             solid_r,
             solid_g,
@@ -1152,7 +1055,8 @@ impl WgpuVideoCompositor {
             crop_y0,
             crop_scale,
             disable_joint_bilateral: u32::from(
-                mask.is_some_and(|mask| mask.is_alpha_matte) || crate::blur_disable_joint_bilateral(),
+                mask.is_some_and(|mask| mask.is_alpha_matte)
+                    || crate::blur_disable_joint_bilateral(),
             ),
             _debug_padding: [0; 3],
         };
@@ -1166,14 +1070,7 @@ impl WgpuVideoCompositor {
             ("refine", &[&gpu.refine_pipeline]),
             (
                 "blur",
-                if run_wide_blur {
-                    &[
-                        &gpu.blur_h_pipeline,
-                        &gpu.blur_v_pipeline,
-                        &gpu.blur_wide_h_pipeline,
-                        &gpu.blur_wide_v_pipeline,
-                    ]
-                } else if run_blur_passes {
+                if run_blur_passes {
                     &[&gpu.blur_h_pipeline, &gpu.blur_v_pipeline]
                 } else {
                     &[]
@@ -1200,12 +1097,22 @@ impl WgpuVideoCompositor {
             }
             // Only diagnostic runs synchronize between passes. Report wall time including submission.
             #[cfg(debug_assertions)]
-            if crate::blur_trace() {
+            if crate::blur_trace() || super::diagnostics::enabled() {
                 gpu.queue.submit([encoder.finish()]);
                 gpu.device
                     .poll(wgpu::PollType::wait_indefinitely())
                     .map_err(|e| EffectsError::DeviceLost(e.to_string()))?;
-                eprintln!("blur gpu {label}_us={}", start.elapsed().as_micros());
+                #[cfg(debug_assertions)]
+                {
+                    if crate::blur_trace() {
+                        eprintln!("blur gpu {label}_us={}", start.elapsed().as_micros());
+                    }
+                    super::diagnostics::record_timing(
+                        meta.sequence,
+                        label,
+                        start.elapsed().as_micros() as u64,
+                    );
+                }
                 encoder = gpu.device.create_command_encoder(&Default::default());
             }
         }
@@ -1222,6 +1129,35 @@ impl WgpuVideoCompositor {
                         0
                     }
                     + std::mem::size_of::<StudioUniforms>()
+            );
+        }
+        #[cfg(debug_assertions)]
+        if super::diagnostics::enabled() {
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "compositor_execution_provider",
+                format!("{}:{}", gpu.backend_api, gpu.adapter_name),
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "compositor_gpu_upload_bytes",
+                pixel_bytes
+                    + if has_mask != 0 {
+                        required_mask_bytes
+                    } else {
+                        0
+                    }
+                    + std::mem::size_of::<StudioUniforms>(),
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "compositor_gpu_readback_bytes",
+                pixel_bytes
+                    + if has_mask != 0 {
+                        pixel_count * std::mem::size_of::<f32>()
+                    } else {
+                        0
+                    },
             );
         }
         encoder.copy_buffer_to_buffer(&bufs.dst_buf, 0, &bufs.staging_buf, 0, pixel_bytes as u64);
@@ -1244,6 +1180,29 @@ impl WgpuVideoCompositor {
             .map_err(|e| EffectsError::DeviceLost(format!("GPU mapped range error: {e}")))?
             .to_vec();
         bufs.staging_buf.unmap();
+        #[cfg(debug_assertions)]
+        if has_mask != 0 && super::diagnostics::enabled() {
+            let refined = super::inspection::read_float_values(
+                &gpu.device,
+                &gpu.queue,
+                &bufs._refined_mask_buf,
+            )
+            .map_err(EffectsError::DeviceLost)?;
+            super::diagnostics::capture_probability_mask(
+                meta.sequence,
+                "05-mask-spatial-refined",
+                &refined,
+                w,
+                h,
+            );
+            super::diagnostics::capture_probability_mask(
+                meta.sequence,
+                "07-alpha-matte-final",
+                &refined,
+                w,
+                h,
+            );
+        }
         self.active_backend = if gpu.backend_api == "Metal" {
             HardwareBackend::Metal
         } else {

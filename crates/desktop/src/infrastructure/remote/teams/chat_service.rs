@@ -15,8 +15,12 @@ fn chat_service_message_detail<'a>(response: &'a Value, message_id: &str) -> Opt
         .or_else(|| response.is_object().then_some(response))
 }
 
-fn chat_service_message_window_url(chat_id: &str, message_id: &str) -> Result<Url, AppError> {
-    let mut url = Url::parse(&chat_service_messages_route(chat_id)?)
+fn chat_service_message_window_url_with_root(
+    root: &str,
+    chat_id: &str,
+    message_id: &str,
+) -> Result<Url, AppError> {
+    let mut url = Url::parse(&chat_service_messages_route_with_root(root, chat_id)?)
         .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?;
     url.path_segments_mut()
         .map_err(|_| AppError::new("teams_chat_url", "O endereço do Teams é inválido."))?
@@ -436,20 +440,44 @@ impl StartupData {
         }
     }
 
+    pub(super) async fn chat_service_root(&self) -> String {
+        super::transport::resolve_chat_service_root(
+            &self.auth,
+            &self.authz_cache,
+            CHAT_SERVICE_ROOT,
+        )
+        .await
+    }
+
+    pub(super) async fn chat_service_messages_route(
+        &self,
+        chat_id: &str,
+    ) -> Result<String, AppError> {
+        let root = self.chat_service_root().await;
+        chat_service_messages_route_with_root(&root, chat_id)
+    }
+
     pub(super) async fn list_chat_service_page(
         &self,
         current_user_id: &str,
         cursor: Option<&str>,
         enrich: bool,
     ) -> Result<RemoteChatPage, AppError> {
+        let root = self.chat_service_root().await;
         let url = match cursor.and_then(|value| value.strip_prefix(CHAT_LIST_CURSOR_PREFIX)) {
-            Some(value) => normalize_chat_service_catalog_url(value, CHAT_SERVICE_ROOT)?,
+            Some(value) => normalize_chat_service_catalog_url(value, &root)?,
             None => {
-                let mut url = Url::parse(CHAT_SERVICE_ROOT).map_err(|_| {
+                let mut url = Url::parse(&root).map_err(|_| {
                     AppError::new("teams_chat_url", "O endereço do Teams é inválido.")
                 })?;
+                let view =
+                    if self.auth.account_kind() == crate::domain::account::AccountKind::Personal {
+                        "mychats"
+                    } else {
+                        "msnp24Equivalent"
+                    };
                 url.query_pairs_mut()
-                    .append_pair("view", "msnp24Equivalent")
+                    .append_pair("view", view)
                     .append_pair("pageSize", &CHAT_PAGE_SIZE.to_string());
                 url.to_string()
             }
@@ -669,7 +697,7 @@ impl StartupData {
         cursor: Option<&str>,
         page_size: usize,
     ) -> Result<RemoteMessagePage, AppError> {
-        let route = chat_service_messages_route(chat_id)?;
+        let route = self.chat_service_messages_route(chat_id).await?;
         let url = chat_service_message_page_url(&route, cursor, page_size)?;
         let body = self
             .get_chat_service_json(url.as_str(), "carregar mensagens")
@@ -725,7 +753,8 @@ impl StartupData {
                 "O identificador da mensagem do Teams é inválido.",
             ));
         }
-        let url = chat_service_message_window_url(chat_id, message_id)?;
+        let root = self.chat_service_root().await;
+        let url = chat_service_message_window_url_with_root(&root, chat_id, message_id)?;
         let response = self
             .get_chat_service_json(url.as_str(), "carregar detalhes da mensagem")
             .await?;
@@ -754,29 +783,25 @@ impl StartupData {
         let mut next_refresh_claims: Option<Option<String>> = None;
         let mut has_refreshed_after_unauthorized = false;
         let mut throttle_retries = 0usize;
+        let origin = super::transport::transport_origin(self.auth.account_kind());
         let response = loop {
-            let token = if let Some(claims) = next_refresh_claims.take() {
-                // Trouter/ChatSvc can reject a still-unexpired token after
-                // revocation or CAE location change. Force one refresh-token
-                // grant (forwarding any `claims` challenge) and retry once.
-                self.auth
-                    .refresh_access_token_with_claims(
-                        CHAT_SERVICE_RESOURCE,
-                        CHAT_SERVICE_SCOPE,
-                        claims.as_deref(),
-                    )
-                    .await
-            } else {
-                self.auth
-                    .access_token(CHAT_SERVICE_RESOURCE, CHAT_SERVICE_SCOPE)
-                    .await
-            }
+            let (force_refresh, claims) = match next_refresh_claims.take() {
+                Some(claims) => (true, claims),
+                None => (false, None),
+            };
+            let credential = super::transport::acquire_transport_credential(
+                &self.auth,
+                &self.authz_cache,
+                CHAT_SERVICE_RESOURCE,
+                CHAT_SERVICE_SCOPE,
+                force_refresh,
+                claims.as_deref(),
+            )
+            .await
             .map_err(auth_app_error)?;
-            let response = self
-                .http
-                .get(url)
-                .bearer_auth(token)
-                .header("Origin", CHAT_SERVICE_ORIGIN)
+            let response = credential
+                .apply_to_chat_request(self.http.get(url))
+                .header("Origin", origin)
                 .header("Accept", "application/json")
                 .send_traced()
                 .await

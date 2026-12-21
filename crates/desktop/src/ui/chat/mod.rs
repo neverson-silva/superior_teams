@@ -2189,10 +2189,14 @@ fn optimistic_content_json(
         }
     }
     for snippet in snippets {
+        let (language, code) = crate::domain::message_content::normalize_automatic_code_block(
+            &snippet.language,
+            &snippet.code,
+        );
         blocks.push(serde_json::json!({
             "kind": "code",
-            "language": snippet.language,
-            "code": snippet.code,
+            "language": language,
+            "code": code,
         }));
     }
     let mut file_attachments = Vec::<serde_json::Value>::new();
@@ -2384,7 +2388,7 @@ fn section_projection_initials(value: &str) -> String {
     }
 }
 
-pub(super) fn resolve_chat_asset_path(source: &str) -> String {
+pub(crate) fn resolve_chat_asset_path(source: &str) -> String {
     source.to_owned()
 }
 
@@ -4482,6 +4486,16 @@ impl ChatView {
         chat_id: &str,
         sender_id: &str,
     ) -> Option<gpui::ImageSource> {
+        self.notification_sender_photo_data(chat_id, sender_id)
+            .and_then(|photo| chat_profile_hover_card::chat_photo_source(&photo))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn notification_sender_photo_data(
+        &self,
+        chat_id: &str,
+        sender_id: &str,
+    ) -> Option<String> {
         let sender_id = normalize_message_sender(sender_id);
         if sender_id.is_empty() {
             return None;
@@ -4493,7 +4507,7 @@ impl ChatView {
                     (normalize_message_sender(&member.user_id) == sender_id)
                         .then_some(member.photo.as_deref())
                         .flatten()
-                        .and_then(chat_profile_hover_card::chat_photo_source)
+                        .map(str::to_owned)
                 })
             })
             .or_else(|| {
@@ -4501,7 +4515,7 @@ impl ChatView {
                     .get(&sender_id)?
                     .photo
                     .as_deref()
-                    .and_then(chat_profile_hover_card::chat_photo_source)
+                    .map(str::to_owned)
             })
     }
 
@@ -8195,6 +8209,7 @@ impl ChatView {
             let hovered_message = self.message_hovered_index.and_then(|index| {
                 self.messages
                     .get(index)
+                    .filter(|message| message.delivery_state != "deleted")
                     .map(|message| (index, message.clone()))
             });
             if let Some((_, message)) = self.message_for_action().or(hovered_message) {
@@ -10752,7 +10767,11 @@ impl ChatView {
     }
 
     fn open_message_actions(&mut self, message_index: usize, cx: &mut Context<Self>) {
-        let Some(message) = self.messages.get(message_index) else {
+        let Some(message) = self
+            .messages
+            .get(message_index)
+            .filter(|message| message.delivery_state != "deleted")
+        else {
             return;
         };
         self.message_action_key = Some(message_projection_key(message));
@@ -10766,7 +10785,9 @@ impl ChatView {
         self.messages
             .iter()
             .enumerate()
-            .find(|(_, message)| message_projection_key(message) == key)
+            .find(|(_, message)| {
+                message.delivery_state != "deleted" && message_projection_key(message) == key
+            })
             .map(|(index, message)| (index, message.clone()))
     }
 

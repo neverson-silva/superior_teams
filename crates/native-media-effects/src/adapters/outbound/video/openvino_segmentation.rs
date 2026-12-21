@@ -209,14 +209,56 @@ impl PersonSegmentationPort for OpenVinoNpuSegmenter {
             ));
         };
         let (width, height) = VARIANT.dims();
+        #[cfg(debug_assertions)]
+        let preprocess_started = std::time::Instant::now();
         self.preprocessor
             .prepare_input_nchw(bytes, &metadata.format, width, height)?;
+        #[cfg(debug_assertions)]
+        {
+            super::diagnostics::capture_preprocessed(
+                metadata.sequence,
+                "02-preprocessed",
+                self.preprocessor.input(),
+                width,
+                height,
+                0.0,
+                1.0,
+            );
+            super::diagnostics::record_timing(
+                metadata.sequence,
+                "preprocessing",
+                preprocess_started.elapsed().as_micros() as u64,
+            );
+            super::diagnostics::record_metric(
+                metadata.sequence,
+                "execution_provider",
+                "openvino:NPU",
+            );
+            super::diagnostics::record_metric(
+                metadata.sequence,
+                "input_tensor_bytes",
+                width * height * 3 * std::mem::size_of::<f32>(),
+            );
+            super::diagnostics::record_metric(
+                metadata.sequence,
+                "output_tensor_bytes",
+                width * height * std::mem::size_of::<f32>(),
+            );
+        }
+        #[cfg(debug_assertions)]
+        let inference_started = std::time::Instant::now();
         let output = infer(
             &mut self.request,
             &mut self.input,
             &self.output,
             self.preprocessor.input(),
         )?;
+        #[cfg(debug_assertions)]
+        super::diagnostics::record_timing(
+            metadata.sequence,
+            "inference_openvino_npu",
+            inference_started.elapsed().as_micros() as u64,
+        );
         self.inferences_completed += 1;
         calibrated_mask(&output, width, height, metadata.timestamp_ns)
     }

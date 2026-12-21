@@ -11,6 +11,8 @@ mod native;
 mod windows;
 #[cfg(target_os = "linux")]
 mod xwayland;
+#[cfg(target_os = "linux")]
+mod xwayland_helper;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::DesktopNotifications;
@@ -18,3 +20,8 @@ pub(crate) use linux::DesktopNotifications;
 pub(crate) use macos::DesktopNotifications;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::DesktopNotifications;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_xwayland_notification_helper() {
+    xwayland_helper::run();
+}

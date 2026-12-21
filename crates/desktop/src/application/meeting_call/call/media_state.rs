@@ -2,6 +2,21 @@
 use super::*;
 
 impl MeetingCall {
+    pub(super) fn publish_local_media_state(
+        &self,
+        local_camera_enabled: bool,
+        updates: &MeetingCallUpdateSender,
+    ) {
+        let _ = updates.send(MeetingCallUpdate {
+            kind: "mediaState".into(),
+            data: json!({
+                "microphoneEnabled": self.microphone_enabled,
+                "cameraEnabled": local_camera_enabled,
+                "cameraRequested": self.camera_enabled,
+            }),
+        });
+    }
+
     pub(super) fn activate_local_microphone(
         &mut self,
         revision: u64,
@@ -19,13 +34,7 @@ impl MeetingCall {
             self.set_local_muted_speaking(false, updates);
         }
         self.set_local_participant_muted(false, updates);
-        let _ = updates.send(MeetingCallUpdate {
-            kind: "mediaState".into(),
-            data: json!({
-                "microphoneEnabled": true,
-                "cameraEnabled": local_camera_enabled,
-            }),
-        });
+        self.publish_local_media_state(local_camera_enabled, updates);
         match self.microphone_state_request(true) {
             Ok((url, body, sequence)) => spawn_microphone_state_request(
                 revision,
@@ -40,13 +49,7 @@ impl MeetingCall {
                 microphone_rtp_gate.store(false, Ordering::Release);
                 self.microphone_enabled = false;
                 self.set_local_participant_muted(true, updates);
-                let _ = updates.send(MeetingCallUpdate {
-                    kind: "mediaState".into(),
-                    data: json!({
-                        "microphoneEnabled": false,
-                        "cameraEnabled": local_camera_enabled,
-                    }),
-                });
+                self.publish_local_media_state(local_camera_enabled, updates);
                 let _ = updates.send(MeetingCallUpdate {
                     kind: "issue".into(),
                     data: json!({"code":error.code,"detail":error.message}),
@@ -203,6 +206,38 @@ impl MeetingCall {
             spawn_camera_send_capabilities(self.auth.clone(), url, mid, request_id);
         }
         Ok(())
+    }
+
+    pub(super) fn request_camera_direction_update(
+        &mut self,
+        revision: u64,
+        generation: u64,
+        enabled: bool,
+        results: &mpsc::UnboundedSender<MeetingMediaControlResult>,
+    ) {
+        match self.camera_direction_request(enabled) {
+            Ok((url, body, mid, request_id)) => spawn_camera_direction_request(
+                revision,
+                generation,
+                enabled,
+                request_id,
+                mid,
+                self.auth.clone(),
+                url,
+                body,
+                results.clone(),
+            ),
+            Err(error) => {
+                let _ = results.send(MeetingMediaControlResult::CameraDirection {
+                    revision,
+                    generation,
+                    enabled,
+                    request_id: 0,
+                    mid: String::new(),
+                    result: Err(error),
+                });
+            }
+        }
     }
 
     pub(super) fn camera_direction_request(

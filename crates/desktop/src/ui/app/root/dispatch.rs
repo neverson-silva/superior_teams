@@ -55,6 +55,7 @@ impl AppRoot {
         if open {
             self.account_action_page = None;
             self.account_menu.update(cx, |view, cx| view.open(cx));
+            self.refresh_account_profiles(cx);
         } else {
             self.account_menu.update(cx, |view, cx| view.close(cx));
         }
@@ -69,6 +70,9 @@ impl AppRoot {
         let was_searching = self.search_results_visible;
         let was_settings = self.page == NavigationTarget::Settings;
         match intent {
+            AppIntent::InstanceActivated => {
+                self.open_main_window(cx);
+            }
             AppIntent::IncomingCall {
                 call_id,
                 generation,
@@ -240,65 +244,29 @@ impl AppRoot {
                 AccountMenuIntent::SignOut => {
                     self.account_action_page = None;
                     self.set_account_profile_open(false, cx);
+                    self.mark_active_account_signed_out(cx);
                     Pin::new(&mut self.backend).sign_out();
                 }
                 AccountMenuIntent::ShowAccount => {
                     cx.open_url("https://myaccount.microsoft.com/");
                 }
                 AccountMenuIntent::ConnectAnotherAccount => {
-                    self.set_account_profile_open(false, cx);
-                    let profile = format!("account-{}", uuid::Uuid::new_v4().simple());
-                    let launched = std::env::current_exe()
-                        .map_err(|error| error.to_string())
-                        .and_then(|executable| {
-                            std::process::Command::new(executable)
-                                .arg("--profile")
-                                .arg(profile)
-                                .spawn()
-                                .map(|_| ())
-                                .map_err(|error| error.to_string())
-                        });
-                    if let Err(error) = launched {
-                        eprintln!("[accounts] could not start separate account instance: {error}");
-                        self.service_notice = Some(
-                            tr(
-                                self.locale,
-                                "app.errors.openAccountInstance",
-                                "Não foi possível abrir outra instância do Superior Teams.",
-                            )
-                            .to_string(),
-                        );
-                    }
+                    self.connect_another_account(
+                        crate::domain::account::AccountKind::WorkOrSchool,
+                        cx,
+                    );
+                }
+                AccountMenuIntent::SwitchAccount { profile_id } => {
+                    self.open_or_focus_account(profile_id, cx);
+                }
+                AccountMenuIntent::RemoveAccount { profile_id } => {
+                    self.remove_saved_account(profile_id, cx);
+                }
+                AccountMenuIntent::ManageAccounts => {
+                    self.open_accounts_settings_page(cx);
                 }
                 AccountMenuIntent::SwitchOrganization { tenant_id } => {
-                    let profile = crate::infrastructure::local::instance_profile();
-                    let launched = std::env::current_exe()
-                        .map_err(|error| error.to_string())
-                        .and_then(|executable| {
-                            let mut command = std::process::Command::new(executable);
-                            if profile != "default" {
-                                command.arg("--profile").arg(profile);
-                            }
-                            command.arg("--tenant").arg(tenant_id);
-                            command
-                                .spawn()
-                                .map(|_| ())
-                                .map_err(|error| error.to_string())
-                        });
-                    match launched {
-                        Ok(()) => self.minimize_main_window(cx),
-                        Err(error) => {
-                            eprintln!("[accounts] could not open selected organization: {error}");
-                            self.service_notice = Some(
-                                tr(
-                                    self.locale,
-                                    "app.errors.openOrganization",
-                                    "Não foi possível abrir esta organização do Teams.",
-                                )
-                                .to_string(),
-                            );
-                        }
-                    }
+                    self.open_or_focus_organization(tenant_id, cx);
                 }
                 AccountMenuIntent::SetPresence {
                     availability,
@@ -375,11 +343,21 @@ impl AppRoot {
                 notification_id,
                 action,
             } => self.handle_meeting_toast_action(notification_id, action, cx),
+            AppIntent::IncomingCallTestAction { id } => self.close_incoming_call_test(&id, cx),
             AppIntent::MeetingFeedback(MeetingFeedbackAction::Dismiss) => {
                 self.close_meeting_feedback_window(cx)
             }
             AppIntent::Meeting(action) => self.handle_meeting(action, cx),
             AppIntent::Authentication(intent) => match intent {
+                AuthenticationIntent::SelectAccountKind(kind) => {
+                    self.backend.rust().auth.set_account_kind(kind);
+                    let authz_cache = self.backend.rust().authz_cache.clone();
+                    let runtime = crate::app_backend::runtime_handle().clone();
+                    runtime.spawn(async move {
+                        authz_cache.clear().await;
+                    });
+                    self.push_accounts_state_to_views(cx);
+                }
                 AuthenticationIntent::SignIn => Pin::new(&mut self.backend).sign_in(),
                 AuthenticationIntent::RestartSignIn => {
                     Pin::new(&mut self.backend).restart_sign_in()

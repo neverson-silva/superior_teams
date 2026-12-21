@@ -180,7 +180,8 @@ mod macos {
         let offset = if reduce_motion {
             0.
         } else {
-            f64::from(1. - alpha) * -14.
+            // AppKit's Y axis grows upward: start above the final origin.
+            f64::from(1. - alpha) * 14.
         };
         native.setFrameOrigin(NSPoint::new(origin.0, origin.1 + offset));
     }
@@ -282,8 +283,9 @@ pub(crate) fn notification_options(
     preferred: Option<gpui::DisplayId>,
 ) -> Option<gpui::WindowOptions> {
     use gpui::{WindowBounds, WindowOptions, size};
-    let position =
-        super::notification_policy::resolve_system_position(cx.compositor_name()).position;
+    let position = super::notification_policy::resolve_system_position(cx.compositor_name())
+        .position
+        .custom_surface_fallback();
     let display = cx
         .displays()
         .into_iter()
@@ -316,7 +318,9 @@ pub(crate) fn notification_options(
     {
         options.show = true;
         options.window_decorations = Some(gpui::WindowDecorations::Client);
-        if super::notification_policy::compositor_uses_wayland(cx.compositor_name()) {
+        if super::notification_policy::compositor_uses_wayland(cx.compositor_name())
+            && !super::notification_policy::uses_gnome_banner_queue()
+        {
             use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
             let mut anchor = Anchor::empty();
             let (top, right, bottom, left) = position

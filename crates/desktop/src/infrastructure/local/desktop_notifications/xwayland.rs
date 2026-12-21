@@ -14,6 +14,7 @@ use tokio::{
 
 use crate::{
     application::notifications::{DesktopEvent, Notice},
+    ui::notifications::notification_palette,
     ui::theme::Theme,
     ui::windowing::notification_policy::NotificationPosition,
 };
@@ -30,6 +31,10 @@ struct HelperNotice {
     title: String,
     body: String,
     sender: String,
+    avatar: Option<String>,
+    preview_enabled: bool,
+    is_message: bool,
+    test_notice: bool,
     actions: Vec<(String, String)>,
     position: &'static str,
     background: String,
@@ -37,13 +42,18 @@ struct HelperNotice {
     border: String,
     text: String,
     muted: String,
-    brand: String,
     reply_placeholder: String,
+    incoming_label: String,
+    dismiss_label: String,
+    gnome_wait_ms: Option<u64>,
+    call: bool,
 }
 
 enum HelperCommand {
     Show(HelperNotice),
     Close(String),
+    ReplyFailed(String, String),
+    GnomeQuiet(bool),
 }
 
 pub(crate) struct XWaylandNotifications {
@@ -62,29 +72,42 @@ impl XWaylandNotifications {
         notice: &Notice,
         position: NotificationPosition,
         theme: Theme,
+        avatar: Option<String>,
+        test_notice: bool,
         reply_placeholder: &str,
+        incoming_label: &str,
+        dismiss_label: &str,
+        gnome_budget: Option<Duration>,
     ) -> Result<(), ()> {
         let Some(position) = position_name(position) else {
             return Err(());
         };
+        let palette = notification_palette(theme);
         let helper_notice = HelperNotice {
             id: notice.id.clone(),
             title: notice.title.clone(),
             body: notice.body.clone(),
             sender: notice.sender_name.clone().unwrap_or_default(),
+            avatar,
+            preview_enabled: notice.preview_enabled,
+            is_message: notice.is_message,
+            test_notice,
             actions: notice
                 .actions
                 .iter()
                 .map(|(action, label)| ((*action).to_owned(), label.clone()))
                 .collect(),
             position,
-            background: color(theme.surface2),
-            input_background: color(theme.surface),
-            border: color(theme.line),
-            text: color(theme.text),
-            muted: color(theme.muted),
-            brand: color(theme.brand),
+            background: color(palette.card),
+            input_background: color(palette.reply),
+            border: color(palette.border),
+            text: color(palette.text),
+            muted: color(palette.muted),
             reply_placeholder: reply_placeholder.to_owned(),
+            incoming_label: incoming_label.to_owned(),
+            dismiss_label: dismiss_label.to_owned(),
+            gnome_wait_ms: gnome_budget.map(|budget| budget.as_millis() as u64),
+            call: notice.call,
         };
         self.commands
             .try_send(HelperCommand::Show(helper_notice))
@@ -93,6 +116,16 @@ impl XWaylandNotifications {
 
     pub fn close(&self, id: &str) {
         let _ = self.commands.try_send(HelperCommand::Close(id.to_owned()));
+    }
+
+    pub fn reply_failed(&self, id: &str, issue: String) {
+        let _ = self
+            .commands
+            .try_send(HelperCommand::ReplyFailed(id.to_owned(), issue));
+    }
+
+    pub fn set_gnome_quiet(&self, quiet: bool) {
+        let _ = self.commands.try_send(HelperCommand::GnomeQuiet(quiet));
     }
 }
 
@@ -122,37 +155,19 @@ struct HelperProcess {
 
 impl HelperProcess {
     async fn start() -> Result<Self, String> {
-        let script = include_str!("xwayland_notification_helper.py");
-        let mut command = Command::new("/usr/bin/python3");
+        let executable = std::env::current_exe()
+            .map_err(|error| format!("could not locate Superior Teams executable: {error}"))?;
+        let mut command = Command::new(executable);
         command
-            .arg("-u")
-            .arg("-c")
-            .arg(script)
+            .arg("--superior-teams-xwayland-notification-helper")
             .env("GDK_BACKEND", "x11")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let child = match command.spawn() {
-            Ok(child) => child,
-            Err(system_python_error) => {
-                let mut fallback = Command::new("python3");
-                fallback
-                    .arg("-u")
-                    .arg("-c")
-                    .arg(script)
-                    .env("GDK_BACKEND", "x11")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
-                fallback.spawn().map_err(|fallback_error| {
-                    format!(
-                        "could not start system Python ({system_python_error}) or python3 ({fallback_error})"
-                    )
-                })?
-            }
-        };
+        let child = command.spawn().map_err(|error| {
+            format!("could not start Rust XWayland notification helper: {error}")
+        })?;
         let mut child = child;
         let stdin = child
             .stdin
@@ -168,12 +183,29 @@ impl HelperProcess {
             .map_err(|_| "XWayland helper startup timed out".to_owned())?
             .map_err(|error| format!("could not read XWayland helper startup: {error}"))?;
         if ready.as_deref() != Some(r#"{"event":"ready"}"#) {
-            return Err("GTK4 XWayland helper did not report readiness".to_owned());
+            let reason = ready
+                .as_deref()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .and_then(|value| {
+                    (value.get("event").and_then(serde_json::Value::as_str)
+                        == Some("startup_failed"))
+                    .then(|| {
+                        value
+                            .get("reason")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned()
+                    })
+                })
+                .unwrap_or_else(|| "helper did not report readiness".to_owned());
+            return Err(format!(
+                "Rust XWayland notification helper failed: {reason}"
+            ));
         }
         tracing::info!(
             target: "superior_teams::notification",
             event = "custom_helper_ready",
-            backend = "gtk4_xwayland",
+            backend = "gtk3_xwayland_rust",
         );
         Ok(Self {
             child,
@@ -201,6 +233,10 @@ impl HelperProcess {
             let _ = self.child.kill().await;
         }
     }
+
+    async fn terminate(mut self) {
+        let _ = self.child.kill().await;
+    }
 }
 
 async fn run_helper(
@@ -210,8 +246,13 @@ async fn run_helper(
     let mut helper: Option<HelperProcess> = None;
     let mut pending = HashMap::new();
     let mut shown = HashSet::new();
+    let mut gnome = HashSet::new();
+    let mut closing: Option<Instant> = None;
 
     loop {
+        if gnome.is_empty() {
+            closing = None;
+        }
         let command = if let Some(process) = helper.as_mut() {
             tokio::select! {
                 command = commands.recv() => match command {
@@ -221,12 +262,15 @@ async fn run_helper(
                 line = process.stdout.next_line() => {
                     match line {
                         Ok(Some(line)) => {
-                            handle_helper_event(&line, &events, &mut pending, &mut shown);
+                            handle_helper_event(&line, &events, &mut pending, &mut shown, &mut gnome);
                             continue;
                         }
                         Ok(None) => {
-                            helper = None;
-                            fail_pending(&events, &mut pending);
+                            if let Some(process) = helper.take() {
+                                process.terminate().await;
+                            }
+                            fail_pending(&events, &mut pending, &mut gnome);
+                            finish_gnome(&events, &mut gnome, &mut shown);
                             close_shown(&events, &mut shown);
                             continue;
                         }
@@ -234,15 +278,27 @@ async fn run_helper(
                             tracing::warn!(
                                 target: "superior_teams::notification",
                                 event = "custom_helper_output_failed",
-                                backend = "gtk4_xwayland",
+                                backend = "gtk3_xwayland_rust",
                                 reason = %error,
                             );
-                            helper = None;
-                            fail_pending(&events, &mut pending);
+                            if let Some(process) = helper.take() {
+                                process.terminate().await;
+                            }
+                            fail_pending(&events, &mut pending, &mut gnome);
+                            finish_gnome(&events, &mut gnome, &mut shown);
                             close_shown(&events, &mut shown);
                             continue;
                         }
                     }
+                }
+                _ = tokio::time::sleep_until(closing.unwrap_or_else(Instant::now)), if closing.is_some() => {
+                    if let Some(process) = helper.take() {
+                        process.terminate().await;
+                    }
+                    fail_pending(&events, &mut pending, &mut gnome);
+                    finish_gnome(&events, &mut gnome, &mut shown);
+                    close_shown(&events, &mut shown);
+                    continue;
                 }
                 _ = tokio::time::sleep_until(
                     pending.values().copied().min().unwrap_or_else(Instant::now)
@@ -253,12 +309,21 @@ async fn run_helper(
                         .filter(|(_, deadline)| **deadline <= now)
                         .map(|(id, _)| id.clone())
                         .collect::<Vec<_>>();
+                    if expired.iter().any(|id| gnome.contains(id)) {
+                        if let Some(process) = helper.take() {
+                            process.terminate().await;
+                        }
+                        fail_pending(&events, &mut pending, &mut gnome);
+                        finish_gnome(&events, &mut gnome, &mut shown);
+                        close_shown(&events, &mut shown);
+                        continue;
+                    }
                     for id in expired {
                         pending.remove(&id);
                         tracing::warn!(
                             target: "superior_teams::notification",
                             event = "custom_helper_delivery_timeout",
-                            backend = "gtk4_xwayland",
+                            backend = "gtk3_xwayland_rust",
                         );
                         if let Some(process) = helper.as_mut() {
                             let close = serde_json::json!({"command":"close", "id":id});
@@ -285,7 +350,7 @@ async fn run_helper(
                         tracing::info!(
                             target: "superior_teams::notification",
                             event = "custom_helper_unavailable",
-                            backend = "gtk4_xwayland",
+                            backend = "gtk3_xwayland_rust",
                             reason = %error,
                         );
                         let _ = events.send(DesktopEvent::CustomUnavailable(notice.id.clone()));
@@ -300,32 +365,50 @@ async fn run_helper(
         let (id, payload) = match command {
             HelperCommand::Show(notice) => {
                 let id = notice.id.clone();
+                if notice.gnome_wait_ms.is_some() {
+                    gnome.insert(id.clone());
+                }
                 (id, serde_json::json!({"command":"show", "notice":notice}))
             }
             HelperCommand::Close(id) => {
                 (id.clone(), serde_json::json!({"command":"close", "id":id}))
             }
+            HelperCommand::ReplyFailed(id, issue) => (
+                id.clone(),
+                serde_json::json!({"command":"reply_failed", "id":id,"issue":issue}),
+            ),
+            HelperCommand::GnomeQuiet(quiet) => (
+                String::new(),
+                serde_json::json!({"command":"gnome_quiet","quiet":quiet}),
+            ),
         };
         if let Err(error) = process.send(&payload).await {
             tracing::info!(
                 target: "superior_teams::notification",
                 event = "custom_helper_write_failed",
-                backend = "gtk4_xwayland",
+                backend = "gtk3_xwayland_rust",
                 reason = %error,
             );
-            helper = None;
-            let was_shown = shown.remove(&id);
+            if let Some(process) = helper.take() {
+                process.terminate().await;
+            }
             pending.remove(&id);
-            if payload["command"] == "show" && !was_shown {
+            if payload["command"] == "show" {
+                gnome.remove(&id);
                 let _ = events.send(DesktopEvent::CustomUnavailable(id));
             }
-            fail_pending(&events, &mut pending);
+            fail_pending(&events, &mut pending, &mut gnome);
+            finish_gnome(&events, &mut gnome, &mut shown);
             close_shown(&events, &mut shown);
         } else if payload["command"] == "show" {
             pending.insert(id, Instant::now() + HELPER_DELIVERY_TIMEOUT);
-        } else {
+        } else if payload["command"] == "close" {
             pending.remove(&id);
-            shown.remove(&id);
+            if gnome.contains(&id) {
+                closing = Some(Instant::now() + HELPER_DELIVERY_TIMEOUT);
+            } else {
+                shown.remove(&id);
+            }
         }
     }
 
@@ -339,6 +422,7 @@ fn handle_helper_event(
     events: &mpsc::UnboundedSender<DesktopEvent>,
     pending: &mut HashMap<String, Instant>,
     shown: &mut HashSet<String>,
+    gnome: &mut HashSet<String>,
 ) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
@@ -351,6 +435,19 @@ fn handle_helper_event(
     };
     let id = id.to_owned();
     match event {
+        "accepted" if gnome.contains(&id) => {
+            pending.remove(&id);
+        }
+        "draft" if gnome.contains(&id) => {
+            if let Some(in_progress) = value["in_progress"].as_bool() {
+                let _ = events.send(DesktopEvent::GnomeDraftChanged { id, in_progress });
+            }
+        }
+        "finished" if gnome.remove(&id) => {
+            pending.remove(&id);
+            shown.remove(&id);
+            let _ = events.send(DesktopEvent::GnomeFinished(id));
+        }
         "shown" => {
             pending.remove(&id);
             shown.insert(id.clone());
@@ -362,13 +459,25 @@ fn handle_helper_event(
             let _ = events.send(DesktopEvent::Closed(id));
         }
         "failed" => {
+            gnome.remove(&id);
             pending.remove(&id);
             shown.remove(&id);
+            tracing::warn!(
+                target: "superior_teams::notification",
+                event = "custom_helper_notification_failed",
+                backend = "gtk3_xwayland_rust",
+                reason = value
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown"),
+            );
             let _ = events.send(DesktopEvent::CustomUnavailable(id));
         }
         "action" => {
             pending.remove(&id);
-            shown.remove(&id);
+            if !gnome.contains(&id) {
+                shown.remove(&id);
+            }
             let action = value
                 .get("action")
                 .and_then(serde_json::Value::as_str)
@@ -389,11 +498,28 @@ fn handle_helper_event(
     }
 }
 
+fn finish_gnome(
+    events: &mpsc::UnboundedSender<DesktopEvent>,
+    gnome: &mut HashSet<String>,
+    shown: &mut HashSet<String>,
+) {
+    for id in gnome.drain() {
+        let event = if shown.remove(&id) {
+            DesktopEvent::GnomeFinished(id)
+        } else {
+            DesktopEvent::CustomUnavailable(id)
+        };
+        let _ = events.send(event);
+    }
+}
+
 fn fail_pending(
     events: &mpsc::UnboundedSender<DesktopEvent>,
     pending: &mut HashMap<String, Instant>,
+    gnome: &mut HashSet<String>,
 ) {
     for (id, _) in pending.drain() {
+        gnome.remove(&id);
         let _ = events.send(DesktopEvent::CustomUnavailable(id));
     }
 }

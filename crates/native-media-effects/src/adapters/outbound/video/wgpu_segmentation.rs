@@ -270,6 +270,9 @@ impl PersonSegmentationPort for WgpuOnnxSegmenter {
         HardwareBackend::Wgpu
     }
     fn segment(&mut self, frame: &VideoFrame) -> Result<SegmentationMask, EffectsError> {
+        let meta = frame.metadata();
+        #[cfg(debug_assertions)]
+        let preprocess_started = std::time::Instant::now();
         self.preprocessor.prepare_input_nchw(
             frame.cpu_bytes().ok_or_else(|| {
                 EffectsError::UnsupportedFormat("GPU inference requires mapped pixels".into())
@@ -278,7 +281,47 @@ impl PersonSegmentationPort for WgpuOnnxSegmenter {
             SIDE,
             SIDE,
         )?;
-        let result = self.infer(self.preprocessor.input(), frame.metadata().timestamp_ns)?;
+        #[cfg(debug_assertions)]
+        {
+            super::diagnostics::capture_preprocessed(
+                meta.sequence,
+                "02-preprocessed",
+                self.preprocessor.input(),
+                SIDE,
+                SIDE,
+                0.0,
+                1.0,
+            );
+            super::diagnostics::record_timing(
+                meta.sequence,
+                "preprocessing",
+                preprocess_started.elapsed().as_micros() as u64,
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "execution_provider",
+                format!("wgpu:{}", self.adapter),
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "gpu_upload_bytes",
+                self.preprocessor.input().len() * std::mem::size_of::<f32>(),
+            );
+            super::diagnostics::record_metric(
+                meta.sequence,
+                "gpu_readback_bytes",
+                SIDE * SIDE * std::mem::size_of::<f32>(),
+            );
+        }
+        #[cfg(debug_assertions)]
+        let inference_started = std::time::Instant::now();
+        let result = self.infer(self.preprocessor.input(), meta.timestamp_ns)?;
+        #[cfg(debug_assertions)]
+        super::diagnostics::record_timing(
+            meta.sequence,
+            "inference_wgpu_including_readback",
+            inference_started.elapsed().as_micros() as u64,
+        );
         self.inferences_completed += 1;
         Ok(result)
     }
